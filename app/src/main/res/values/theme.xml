@@ -1,0 +1,8 @@
+<resources>
+    <color name="night">#060b1e</color>
+    <style name="LavaTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/night</item>
+        <item name="android:colorAccent">#ffe1e0</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>
