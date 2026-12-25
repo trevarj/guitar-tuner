@@ -3,7 +3,7 @@ package dev.lavatuner
 import kotlin.math.*
 
 internal const val ISOLATED = .94f
-private const val CONTACT_DEPTH = .22f
+private const val CONTACT_DEPTH = .62f
 
 internal fun smooth(value: Float): Float {
     val t = value.coerceIn(0f, 1f)
@@ -17,7 +17,7 @@ internal open class WaxParcel(val width: Float, val height: Float, val depth: Fl
     var dy = 0f
     var spin = 0f
     var strain = 0f
-    val perspective = .96f + .06f * depth
+    val perspective = .988f + .012f * depth
     val lobe = WaxLobe()
 
     fun place(contour: WaxContour, time: Float, pull: Float, scale: Float) {
@@ -54,34 +54,40 @@ internal open class WaxParcel(val width: Float, val height: Float, val depth: Fl
     }
 }
 
-/** A depth plane shares a liquid surface. Partition the full population once:
- * adding a bead must not change who is in front, and a chain of intermediate
- * depths must not weld the front of the lamp to the back.
- */
-internal class WaxContacts(private val bodies: Array<out WaxParcel>) {
+internal class WaxContacts(private val bodies: Array<out WaxParcel>, depth: Int = DEFAULT_TANK_DEPTH) {
     val order = bodies.indices.sortedByDescending { bodies[it].depth }.toIntArray()
+    val deepestSplit = splitAt(1f)
+    var planeBreak = order.size
+        private set
+    var halfGap = 0f
+        private set
 
     init {
-        var front = Float.POSITIVE_INFINITY
-        var plane = -1
-        for (i in order) {
-            val b = bodies[i]
-            if (front - b.depth > CONTACT_DEPTH) {
-                front = b.depth
-                plane++
-            }
-            b.lobe.plane = plane
+        configure(depth)
+    }
+
+    fun configure(depth: Int) {
+        val fraction = (depth - TANK_DEPTHS.first).toFloat() / (TANK_DEPTHS.last - TANK_DEPTHS.first)
+        halfGap = .043f + .337f * fraction * fraction
+        planeBreak = if (fraction <= CONTACT_DEPTH) order.size else splitAt(fraction)
+    }
+
+    private fun splitAt(fraction: Float): Int {
+        val first = order.firstOrNull() ?: return 0
+        val front = bodies[first].depth
+        for (k in 1 until order.size) {
+            if ((front - bodies[order[k]].depth) * fraction > CONTACT_DEPTH) return k
         }
+        return order.size
     }
 
     fun step(count: Int, scale: Float, dt: Float) {
         for (i in order.indices) {
             if (order[i] >= count) continue
             val a = bodies[order[i]]
-            for (j in i + 1 until order.size) {
-                val b = bodies[order[j]]
-                if (b.lobe.plane != a.lobe.plane) break
-                if (order[j] < count) flow(a, b, scale, dt)
+            val end = if (i < planeBreak) planeBreak else order.size
+            for (j in i + 1 until end) {
+                if (order[j] < count) flow(a, bodies[order[j]], scale, dt)
             }
         }
     }

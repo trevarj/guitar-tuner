@@ -63,7 +63,7 @@ private fun frequency(value: Double?) = value?.let { String.format(Locale.ROOT, 
 
 @Composable
 private fun Precision(s: Session, compact: Boolean) {
-    val reading = s.reading
+    val reading = s.displayReading
     val target = frequency(reading.note?.let { hz(it, s.options.reference) })
     val measured = frequency(reading.measured)
     val cents = reading.offset?.let {

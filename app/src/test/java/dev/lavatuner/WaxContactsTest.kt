@@ -30,8 +30,39 @@ class WaxContactsTest {
     }
 
     @Test fun depthPassesAndNearMissesDoNotDeflect() {
-        assertUndisturbedCrossing(y = 0f, depth = .42f)
+        assertUndisturbedCrossing(y = 0f, depth = .92f)
         assertUndisturbedCrossing(y = .39f, depth = .18f)
+    }
+
+    @Test fun reducingTankDepthLetsOppositeParcelsMakeContact() {
+        val a = WaxParcel(.3f, .3f, .04f).apply { x = -.14f; dx = .12f }
+        val b = WaxParcel(.3f, .3f, .95f).apply { x = .14f; dx = -.12f }
+        val wax = WaxContacts(arrayOf(a, b), TANK_DEPTHS.last)
+        wax.step(2, 1f, dt)
+        assertEquals(.12f, a.dx, 0f)
+        assertEquals(-.12f, b.dx, 0f)
+
+        wax.configure(TANK_DEPTHS.first)
+        wax.step(2, 1f, dt)
+        assertTrue(a.dx < .12f && b.dx > -.12f)
+        assertEquals(0f, a.dx + b.dx, .000001f)
+    }
+
+    @Test fun aMiddleParcelCannotChainTheBackIntoTheFrontLayer() {
+        val back = WaxParcel(.2f, .2f, .04f).apply { x = -.18f; dx = .12f }
+        val middle = WaxParcel(.2f, .2f, .42f)
+        val front = WaxParcel(.2f, .2f, .95f).apply { x = .18f; dx = -.12f }
+        val wax = WaxContacts(arrayOf(back, middle, front), TANK_DEPTHS.last)
+
+        wax.step(2, 1f, dt)
+        assertEquals(.12f, back.dx, 0f)
+        assertEquals(0f, middle.dx, 0f)
+
+        wax.step(3, 1f, dt)
+        assertEquals(.12f, back.dx, 0f)
+        assertTrue(middle.dx < 0f)
+        assertTrue(front.dx > -.12f)
+        assertEquals(0f, middle.dx + front.dx + .12f, .000001f)
     }
 
     @Test fun theThirdLobeCanJoinWithoutStealingOrBreakingTheFirstContact() {
@@ -104,7 +135,7 @@ class WaxContactsTest {
         val a = WaxParcel(.30f, .30f, .04f).apply { x = -.5f; dx = .25f }
         val b = WaxParcel(.30f, .30f, depth).apply { x = .5f; this.y = y; dx = -.25f }
         val bodies = arrayOf(a, b)
-        val wax = WaxContacts(bodies)
+        val wax = WaxContacts(bodies, TANK_DEPTHS.last)
         repeat(240) { tick(wax, bodies, 1.072f) }
         assertEquals(.5f, a.x, .00001f)
         assertEquals(-.5f, b.x, .00001f)

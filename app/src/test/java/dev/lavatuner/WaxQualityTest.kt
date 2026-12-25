@@ -26,8 +26,8 @@ class WaxQualityTest {
 
     @Test fun theSharperGridResolvesTheGapBetweenTwoNearlyTouchingDepths() {
         val circle = WaxContour { u, v -> hypot(u - .5f, v - .5f) <= 1f / 2.36f }
-        val bodies = arrayOf(WaxParcel(.2f, .2f, .1f), WaxParcel(.2f, .2f, .8f))
-        val contacts = WaxContacts(bodies)
+        val bodies = arrayOf(WaxParcel(.2f, .2f, .1f), WaxParcel(.2f, .2f, .9f))
+        val contacts = WaxContacts(bodies, TANK_DEPTHS.last)
         for ((i, b) in bodies.withIndex()) {
             // A four-pixel sliver of background on a 1080px display.
             b.lobe.place(circle, if (i == 0) -.102f else .102f, 0f, b.width, b.height, 0f, 0f, b.depth, 0f)

@@ -23,9 +23,10 @@ import kotlin.math.*
 private const val STEP = 1f / 60
 private const val BROADEN = 1.072f // projected area ×1.15
 private const val GAP_TICKS = 15 // one quarter second, longer than the tuner's Hold
-private const val RELEASE_TICKS = 66
 private const val GREEN_FADE = .34f
 private const val GREEN_FROM_PULL = .56f
+private const val APPROACH_RANGE = 75f
+private const val NEAR_PULL = .90f
 private const val WAX_TAG = "LavaWax"
 private const val RED = 0xf44255
 private const val AMBER = 0xefa045
@@ -46,11 +47,7 @@ private fun rgb(r: Float, g: Float, b: Float) =
  * One step per 60 Hz simulation tick. A held reading can still contain the old note.
  */
 internal class LavaMotion {
-    private var accepted = false
     private var gap = 0
-    private var release = 0
-    private var fromPull = 0f
-    private var fromTint = RED
     private var target = 0f
     private var targetTint = RED
     private var velocity = 0f
@@ -61,7 +58,6 @@ internal class LavaMotion {
     val tint get() = rgb(r, g, b)
     var pull = 0f
         private set
-    val releasing get() = release > 0
 
     fun step(reading: Reading, still: Boolean = false) {
         val pitched = reading.heardNote != null && when (reading.cue) {
@@ -69,63 +65,39 @@ internal class LavaMotion {
             else -> true
         }
         if (pitched) {
-            if (!still && gap >= GAP_TICKS && release == 0) {
-                // Capture what's actually visible, not the previous pitch's goal.
-                release = RELEASE_TICKS
-                fromPull = pull
-                fromTint = tint
-                velocity = 0f
-            }
             gap = 0
-            accepted = true
-            val error = abs(reading.offset ?: 100.0).toFloat()
+            val usable = reading.safe || reading.cue == Cue.Fresh
+            val error = abs(reading.offset ?: APPROACH_RANGE.toDouble()).toFloat()
             target = when {
                 reading.verified -> 1f
-                !reading.safe -> 0f
-                else -> .97f * ((25f - error) / 22f).coerceIn(0f, 1f)
+                !usable -> 0f
+                else -> NEAR_PULL * smooth((APPROACH_RANGE - error) / (APPROACH_RANGE - 5f))
             }
-            targetTint = when {
-                reading.verified -> GREEN
-                !reading.safe -> RED
-                else -> {
-                    val t = ((27f - error) / 16f).coerceIn(0f, 1f)
-                    fun mix(shift: Int) = (1 - t) * channel(RED, shift) + t * channel(AMBER, shift)
-                    rgb(mix(16), mix(8), mix(0))
-                }
-            }
-        } else if (accepted && gap < GAP_TICKS) gap++
+            val warm = if (usable) smooth((APPROACH_RANGE - error) / (APPROACH_RANGE - 15f)) else 0f
+            fun mix(shift: Int) = (1 - warm) * channel(RED, shift) + warm * channel(AMBER, shift)
+            targetTint = if (reading.verified) GREEN else rgb(mix(16), mix(8), mix(0))
+        } else if (gap < GAP_TICKS) gap++
 
-        val verified = targetTint == GREEN
+        val idle = gap >= GAP_TICKS || still && (reading.cue == Cue.Quiet || reading.cue == Cue.Mixed)
+        val goal = if (idle) 0f else target
+        val verified = !idle && targetTint == GREEN
         if (still) {
-            release = 0
             velocity = 0f
-            pull = target
+            pull = goal
             green = if (verified) 1f else 0f
-        } else if (release > 0 && !verified) {
-            val t = --release / RELEASE_TICKS.toFloat()
-            val weight = smooth(t)
-            val next = fromPull * weight
-            velocity = (next - pull) / STEP
-            pull = next
-            green = 0f
-            fun fade(shift: Int) = channel(RED, shift) * (1 - weight) + channel(fromTint, shift) * weight
-            r = fade(16)
-            g = fade(8)
-            b = fade(0)
-            return
         } else {
-            release = 0
-            val force = if (verified) 110f else 85f
-            val damping = if (verified) 21f else 17f
-            velocity += (force * (target - pull) - damping * velocity) * STEP
+            val force = if (idle) 9f else if (verified) 110f else 85f
+            val damping = if (idle) 6f else if (verified) 21f else 17f
+            velocity += (force * (goal - pull) - damping * velocity) * STEP
             val next = pull + velocity * STEP
             pull = next.coerceIn(0f, 1f)
             if (next != pull) velocity = 0f
-            green = (green + (if (verified) STEP else -STEP) / GREEN_FADE).coerceIn(0f, 1f)
+            val fade = if (idle) .8f else GREEN_FADE
+            green = (green + (if (verified) STEP else -STEP) / fade).coerceIn(0f, 1f)
         }
         val mix = smooth(green) * smooth((pull - GREEN_FROM_PULL) / (ISOLATED - GREEN_FROM_PULL))
-        val color = if (verified) AMBER else targetTint
-        val rate = if (still) 1f else .10f
+        val color = if (idle) RED else if (verified) AMBER else targetTint
+        val rate = if (still) 1f else if (idle) .035f else .10f
         fun level(shift: Int): Float {
             val base = channel(color, shift)
             return base + mix * (channel(GREEN, shift) - base)
@@ -223,7 +195,7 @@ private class FieldImage(columns: Int, rows: Int, light: WaxLight) {
  * Thermal lag at the reservoirs drives buoyancy against viscous drag; deformation is a
  * damped capillary mode. Bodies keep their free paths behind the pitch-dependent pull.
  */
-class Lava(res: Resources, private var blobCount: Int, blobSize: Int) {
+class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private var tankDepth: Int) {
     private val backdrop = BacklitLava(res)
     private val bank = BitmapFactory.decodeResource(res, R.drawable.lava_bank).contour()
     private val pocket = BitmapFactory.decodeResource(res, R.drawable.lava_pocket).contour()
@@ -254,7 +226,7 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int) {
         Body(bead, -.01f, .56f, .14f, .12f, -30f, .82f, .61f),
         Body(pocket, .32f, -.67f, .44f, .25f, 27f, .91f, -.76f),
     )
-    private val contacts = WaxContacts(bodies)
+    private val contacts = WaxContacts(bodies, tankDepth)
     private var blobScale = BROADEN * blobSize / 100f
     private var spread = 1f
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -300,15 +272,22 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int) {
         spread = next
     }
 
-    fun configure(count: Int, size: Int) {
+    fun configure(count: Int, size: Int, depth: Int) {
         val scale = BROADEN * size / 100f
-        if (count == blobCount && scale == blobScale) return
-        blobCount = count
-        blobScale = scale
-        quality.configure(count, size)
+        if (count == blobCount && scale == blobScale && depth == tankDepth) return
+        if (count != blobCount || scale != blobScale) {
+            blobCount = count
+            blobScale = scale
+            quality.configure(count, size)
+            spreadLanes()
+        }
+        if (depth != tankDepth) {
+            tankDepth = depth
+            contacts.configure(depth)
+            nativeWax?.configure(contacts)
+        }
         measureFrame = false
         renderNanos = 0L
-        spreadLanes()
         tick++
     }
 
@@ -328,7 +307,7 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int) {
                 if (pull < ISOLATED) {
                     for (i in 0 until blobCount) move(i)
                     contacts.step(blobCount, blobScale, STEP)
-                    if (radius > 0f && pull < .005f && !motion.releasing) circulate()
+                    if (radius > 0f && pull < .005f) circulate()
                 }
                 accumulated -= STEP
             }
@@ -397,9 +376,9 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int) {
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return
-        val band = w * .12f
+        val band = w * .075f
         if (width != w || leftReflection == null) {
-            val mask = intArrayOf(0x00ffffff, 0x34ffffff, 0x20ffffff, 0x00ffffff)
+            val mask = intArrayOf(0x00ffffff, 0x1bffffff, 0x0bffffff, 0x00ffffff)
             val stops = floatArrayOf(0f, .38f, .69f, 1f)
             leftReflection = LinearGradient(0f, 0f, band, 0f, mask, stops, Shader.TileMode.CLAMP)
             rightReflection = LinearGradient(w, 0f, w - band, 0f, mask, stops, Shader.TileMode.CLAMP)
@@ -415,16 +394,16 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int) {
             val layer = canvas.saveLayer(left, 0f, right, h, null)
             canvas.clipRect(left, 0f, right, h)
             val transform = canvas.save()
-            canvas.translate(axis, -.035f * h)
-            canvas.scale(-.18f, 1.07f)
+            canvas.translate(axis, 0f)
+            canvas.scale(-.12f, 1f)
             drawField(frosted = true)
             canvas.restoreToCount(transform)
             reflectionMask.shader = mask
             canvas.drawRect(left, 0f, right, h, reflectionMask)
             canvas.restoreToCount(layer)
         }
-        reflect(0f, band, .14f * w, leftReflection)
-        reflect(w - band, w, 1.04f * w, rightReflection)
+        reflect(0f, band, .10f * w, leftReflection)
+        reflect(w - band, w, 1.02f * w, rightReflection)
         drawField()
     }
 

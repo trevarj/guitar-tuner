@@ -110,9 +110,10 @@ private fun Tuner(s: Session, foreground: Boolean, granted: Boolean, blocked: Bo
     val resources = LocalView.current.resources
     val count = s.options.blobCount
     val size = s.options.blobSize
-    val lava = remember(resources) { Lava(resources, count, size) }
-    LaunchedEffect(lava, count, size) { lava.configure(count, size) }
-    val reading by rememberUpdatedState(s.reading)
+    val depth = s.options.tankDepth
+    val lava = remember(resources) { Lava(resources, count, size, depth) }
+    LaunchedEffect(lava, count, size, depth) { lava.configure(count, size, depth) }
+    val reading by rememberUpdatedState(s.lavaReading)
     val still = s.options.reducedMotion || !ValueAnimator.areAnimatorsEnabled()
     val running = foreground && s.active
     LaunchedEffect(running, still, if (running && still) reading else null) {

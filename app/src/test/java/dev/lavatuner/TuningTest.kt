@@ -87,6 +87,125 @@ class TuningTest {
         assertNull(t.reading.marker)
     }
 
+    @Test fun theLastNoteAndDirectionStayThroughRingOutUntilARealNewString() {
+        val t = Tuning(library.first { it.id == "drop-cs" })
+        for (ms in 0L..180 step 20) t.pitch(ms, note = 37, offset = 32, attack = ms == 0L)
+        val sharp = t.displayReading
+        assertEquals(37, sharp.heardNote)
+        assertEquals(Cue.Down, sharp.cue)
+        for (ms in 200L..560 step 20) {
+            t.feed(Frame(ms, if (ms < 300) Signal.Weak else Signal.Quiet))
+            assertEquals(sharp, t.displayReading)
+        }
+        assertNull(t.reading.heardNote)
+        t.pitch(580, note = 25, attack = true)
+        assertEquals(sharp, t.displayReading)
+        for (ms in 600L..640 step 20) {
+            t.pitch(ms, note = 63, offset = -18)
+            assertEquals(sharp, t.displayReading)
+        }
+        for (ms in 660L..900 step 20) t.pitch(ms, note = 63, offset = -18)
+        assertEquals(63, t.displayReading.heardNote)
+        assertEquals(63, t.displayReading.note)
+        assertEquals(Cue.Up, t.displayReading.cue)
+    }
+
+    @Test fun greenDoesNotFlickerAtTheToleranceEdgeButLeavesForSustainedDrift() {
+        val t = Tuning(library.first { it.id == "drop-cs" })
+        for (ms in 0L..800 step 20) t.pitch(ms, note = 37, attack = ms == 0L)
+        assertEquals(Cue.Verified, t.displayReading.cue)
+        for (ms in 820L..1140 step 20) {
+            t.pitch(ms, note = 37, offset = if (ms % 40 == 0L) 6 else -6)
+            assertEquals(Cue.Verified, t.displayReading.cue)
+        }
+        t.feed(Frame(1160, Signal.Weak))
+        assertEquals(Cue.Verified, t.displayReading.cue)
+        for (ms in 1180L..1260 step 20) {
+            t.pitch(ms, note = 37, offset = 14)
+            assertEquals(Cue.Verified, t.displayReading.cue)
+        }
+        for (ms in 1280L..1620 step 20) t.pitch(ms, note = 37, offset = 14)
+        assertEquals(Cue.Down, t.displayReading.cue)
+        for (ms in 1640L..2220 step 20) t.pitch(ms, note = 37, offset = 6)
+        assertEquals(Cue.Down, t.displayReading.cue)
+        for (ms in 2240L..2760 step 20) t.pitch(ms, note = 37)
+        assertEquals(Cue.Verified, t.displayReading.cue)
+    }
+
+    @Test fun explicitlyRetargetingKeepsTheNoteButNotAnOldDirectionsLabel() {
+        val t = Tuning(library.first { it.id == "drop-cs" })
+        for (ms in 0L..200 step 20) t.pitch(ms, note = 37, offset = 25, attack = ms == 0L)
+        val result = t.displayReading
+        assertEquals(Cue.Down, result.cue)
+        t.clear(keepFeedback = true)
+        assertEquals(result, t.displayReading)
+        t.tap(1)
+        assertEquals(37, t.displayReading.heardNote)
+        assertEquals(44, t.displayReading.note)
+        assertEquals(Cue.Quiet, t.displayReading.cue)
+    }
+
+    @Test fun shortWeakGapPausesRatherThanResetsOrCreditsDwell() {
+        for (guided in listOf(false, true)) {
+            val t = Tuning(library.first { it.id == "drop-cs" })
+            if (guided) t.startGuide()
+            val required = if (guided) 600L else 400L
+            for (ms in 0L..required - 40 step 20) t.pitch(ms, note = 37, attack = ms == 0L)
+            t.feed(Frame(required - 20, Signal.Weak))
+            t.feed(Frame(required, Signal.Weak))
+            assertEquals(Cue.Hold, t.reading.cue)
+            t.pitch(required + 20, note = 37)
+            t.pitch(required + 40, note = 37)
+            assertEquals(Cue.Settling, t.reading.cue)
+            assertEquals(0, t.confirmations)
+            t.pitch(required + 60, note = 37)
+            assertEquals(Cue.Verified, t.reading.cue)
+            assertEquals(1, t.confirmations)
+            assertEquals(guided, t.nextReady)
+        }
+    }
+
+    @Test fun silenceOrAnExtendedWeakGapResetsDwell() {
+        for (gap in listOf(Signal.Quiet, Signal.Weak, Signal.Mixed)) {
+            val t = Tuning(library.first { it.id == "drop-cs" })
+            for (ms in 0L..380 step 20) t.pitch(ms, note = 37, attack = ms == 0L)
+            val resume = if (gap == Signal.Weak) 480L else 420L
+            for (ms in 400L until resume step 20) t.feed(Frame(ms, gap))
+            for (ms in resume..resume + 380 step 20) t.pitch(ms, note = 37)
+            assertEquals(Cue.Settling, t.reading.cue)
+            assertEquals(0, t.confirmations)
+            t.pitch(resume + 400, note = 37)
+            assertEquals(Cue.Verified, t.reading.cue)
+        }
+    }
+
+    @Test fun lowDropCSharpMustActuallySettleIntoTolerance() {
+        val t = Tuning(library.first { it.id == "drop-cs" })
+        val target = hz(37, t.options.reference)
+        val sharp = target * 2.0.pow(32 / 1200.0)
+        val settling = target * 2.0.pow(16 / 1200.0)
+        val rate = 48000
+        val detector = PitchDetector(rate)
+        val pcm = ShortArray(rate / 50)
+        repeat(65) { hop ->
+            for (i in pcm.indices) {
+                val s = (hop * pcm.size + i).toDouble() / rate
+                val phase = 2 * PI * (sharp * min(s, .24) + settling * (s - .24).coerceIn(0.0, .24) +
+                    target * max(0.0, s - .48))
+                pcm[i] = (130 * exp(-1.3 * s) * (sin(phase) + .55 * sin(2 * phase) +
+                    .22 * sin(3 * phase))).roundToInt().toShort()
+            }
+            t.feed(detector.analyze(pcm, pcm.size, 20L * hop, bass = true))
+            if (hop == 10 || hop == 22) {
+                assertEquals(Cue.Down, t.reading.cue)
+                assertEquals(if (hop == 10) 32.0 else 16.0, t.reading.offset!!, 2.0)
+            }
+            if (hop < 43) assertFalse(t.reading.verified)
+        }
+        assertEquals(Cue.Verified, t.reading.cue)
+        assertEquals(0.0, t.reading.offset!!, 2.0)
+    }
+
     @Test fun lockedOctaveAndMismatchCannotVerify() {
         val t = Tuning()
         t.tap(0)

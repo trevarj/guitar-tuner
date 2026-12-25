@@ -23,17 +23,19 @@ import kotlin.math.*
 private val rail = Color(0x99f5eff0)
 private val outline = Color(0xf10d080e)
 private val noteInk = Color(0xfff6f4f1)
+private val SILENT_CUES = setOf(Cue.Quiet, Cue.Mixed, Cue.Hold)
 
 @Composable
 fun Compass(session: Session, modifier: Modifier) {
     val lava = LocalLava.current
-    val read = session.reading
+    val read = session.displayReading
     val names = session.names
     val heard = read.heardNote
     val target = read.note ?: session.preset.strings.firstOrNull()?.plus(session.capo)
     val reference = target ?: 60
     val label = buildString {
-        append(heard?.let { "Heard " + noteName(it, names) } ?: "Waiting for pitch")
+        val stale = session.reading.cue in SILENT_CUES
+        append(heard?.let { (if (stale) "Last heard " else "Heard ") + noteName(it, names) } ?: "Waiting for pitch")
         target?.let { append(". Target ").append(noteName(it, names)) }
     }
     val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.28f)
@@ -44,14 +46,15 @@ fun Compass(session: Session, modifier: Modifier) {
     val solid = remember { Typeface.create("sans-serif", Typeface.BOLD) }
     val medium = remember { Typeface.create("sans-serif-medium", Typeface.NORMAL) }
     val glyphs = remember { Rect() }
+    val feedback = when (read.cue) {
+        Cue.Up -> "Tune up"
+        Cue.Down -> "Tune down"
+        Cue.Verified -> "In tune"
+        Cue.Settling -> "Hold steady"
+        else -> null
+    }
     Canvas(modifier.semantics {
         contentDescription = label
-        val feedback = when (read.cue) {
-            Cue.Up -> "Tune up"
-            Cue.Down -> "Tune down"
-            Cue.Verified -> "In tune"
-            else -> null
-        }
         if (feedback != null) {
             stateDescription = feedback
             liveRegion = LiveRegionMode.Polite
@@ -111,7 +114,7 @@ fun Compass(session: Session, modifier: Modifier) {
             canvas.drawText(text, pos.x, baseline, type)
         }
         read.marker?.let {
-            val angle = .3f * it.toFloat()
+            val angle = if (read.verified) 0f else .3f * it.toFloat()
             val accent = read.accent
             arc(min(0f, angle), abs(angle), accent, 2.7f)
             val hit = polar(angle, radius - 10*unit)
@@ -137,6 +140,19 @@ fun Compass(session: Session, modifier: Modifier) {
             val end = x + type.measureText(letter) / 2
             type.textSize = octaveSize
             canvas.drawText(octave, end + gap + octaveWidth / 2, base + 2*unit, type)
+        }
+        if (feedback != null) {
+            type.clearShadowLayer()
+            type.typeface = solid
+            type.textSize = 23f * unit * fontScale
+            val y = center.y + 75f * unit - .5f * (type.ascent() + type.descent())
+            type.style = Paint.Style.STROKE
+            type.strokeWidth = 3.5f * unit
+            type.color = outline.toArgb()
+            canvas.drawText(feedback, center.x, y, type)
+            type.style = Paint.Style.FILL
+            type.color = read.accent.toArgb()
+            canvas.drawText(feedback, center.x, y, type)
         }
     }
 }

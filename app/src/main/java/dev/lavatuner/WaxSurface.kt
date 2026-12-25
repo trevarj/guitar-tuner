@@ -32,12 +32,14 @@ internal class WaxContour(opaque: (u: Float, v: Float) -> Boolean) {
 }
 
 internal const val LOBE_FLOATS = 12 // three float4 uniforms per lobe
+internal const val WAX_BLEND = .94f
+internal const val STUDIO_SCALE = .385f
+internal const val STUDIO_RIM_SHADE = 22f
 
 /** A bent ellipsoid. Its squared half-height is a paraboloid in local
  * coordinates. Unlike a radial distance, it has a smooth normal at the pole.
  */
 internal class WaxLobe {
-    var plane = 0
     var cx = 0f
         private set
     var cy = 0f
@@ -147,7 +149,7 @@ internal class WaxRow(val size: Int) {
     fun add(i: Int, h: Float, x: Float, y: Float, r: Float, wet: Float = 1f) {
         val previous = height[i]
         if (previous != Float.NEGATIVE_INFINITY) {
-            val blend = .94f * min(r, radius[i]) * wet
+            val blend = WAX_BLEND * min(r, radius[i]) * wet
             val delta = h - previous
             if (delta <= -blend) return
             if (delta < blend) {
@@ -200,17 +202,26 @@ internal class WaxRow(val size: Int) {
  * bounce strips move continuously with the normal, not with a sprite's spin.
  */
 internal class WaxLight(private val image: IntArray, private val side: Int) {
-    private val center = side * .5f
-    private val scale = side * .385f // stay inside the sphere's irregular alpha rim
+    private val center = (side - 1) * .5f
+    private val scale = side * STUDIO_SCALE // stay inside the sphere's irregular alpha rim
 
     fun sample(x: Float, y: Float, zSquared: Float): Int {
         val inv = 1f / max(.035f, x*x + y*y + zSquared)
         val factor = scale * sqrt(inv)
-        val i = (center + x*factor).toInt()
-        val j = (center + y*factor).toInt()
-        val gray = image[j*side + i] and 255
+        val u = center + x*factor
+        val v = center + y*factor
+        val i = u.toInt()
+        val j = v.toInt()
+        val top = j*side + i
+        val bottom = top + side
+        val tx = u - i
+        val a = image[top] and 255
+        val b = image[bottom] and 255
+        val upper = a + tx * ((image[top+1] and 255) - a)
+        val lower = b + tx * ((image[bottom+1] and 255) - b)
+        val gray = upper + (v - j) * (lower - upper)
         val roll = max(0f, 1f - 2.4f * zSquared * inv)
-        return gray - (roll*roll * 34f).toInt()
+        return (gray - roll*roll * STUDIO_RIM_SHADE + .5f).toInt().coerceAtLeast(0)
     }
 }
 
@@ -227,53 +238,62 @@ internal class WaxSurface(val width: Int, val height: Int, private val light: Wa
         val step = 1f / width
         val x = left + .5f * step
         val wet = smooth(pull / .44f)
+        val halfGap = contacts.halfGap
+        val planeBreak = contacts.planeBreak
         val order = contacts.order
+        val occluded = if (wet == 0f) pixels else null
+        val back = if (wet == 0f) visible else layer
         pixels.fill(0)
         for (j in 0 until height) {
             val y = top + (j + .5f) * step
             val offset = j * width
             visible.clear()
-            var plane = -1
-            var target = visible
-            for (k in order) {
-                if (k >= count) continue
-                val lobe = bodies[k].lobe
-                if (plane != lobe.plane) {
-                    if (plane >= 0) {
-                        if (wet == 0f) {
-                            paint(visible, offset, step)
-                        } else {
-                            if (target === layer) visible.behind(layer, wet)
-                            target = layer
-                        }
-                        target.clear()
-                    }
-                    plane = lobe.plane
-                }
-                lobe.deposit(target, x, y, step, if (wet == 0f) pixels else null, offset)
+            for (i in 0 until planeBreak) {
+                val k = order[i]
+                if (k < count) bodies[k].lobe.deposit(visible, x, y, step)
             }
-            if (target === layer) visible.behind(layer, wet)
+            if (planeBreak < order.size && count > 0) {
+                if (wet == 0f) paint(visible, offset, halfGap)
+                back.clear()
+                for (i in planeBreak until order.size) {
+                    val k = order[i]
+                    if (k < count) bodies[k].lobe.deposit(back, x, y, step, occluded, offset)
+                }
+                if (back === layer) visible.behind(layer, wet)
+            }
             if (pull > 0f) core.deposit(visible, x, y, step)
-            paint(visible, offset, step)
+            paint(visible, offset, halfGap)
         }
     }
 
     // Front to back. Composite the fractional coverage at a silhouette, but
     // never evaluate a hidden light sample or shade a joined internal rim.
-    private fun paint(row: WaxRow, offset: Int, step: Float) {
+    private fun paint(row: WaxRow, offset: Int, halfGap: Float) {
         for (i in row.first until row.end) {
             val h = row.height[i]
-            if (h <= -.5f*step) continue
+            if (h == Float.NEGATIVE_INFINITY) continue
             val index = offset + i
             val front = pixels[index]
             val coverage = front ushr 24
             if (coverage == 255) continue
-            var gray = light.sample(row.nx[i], row.ny[i], 2f * max(0f, h) / row.radius[i])
-            var alpha = if (h >= .5f*step) 255 else ((.5f + h*width) * 255f).toInt()
+            val nx = row.nx[i]
+            val ny = row.ny[i]
+            val slope = max(.0001f, abs(nx) + abs(ny))
+            val projected = h * width
+            if (projected <= -.5f * slope) continue
+            val back = if (projected >= .5f * slope) (255 - coverage).toFloat()
+                else (.5f + projected / slope) * (255 - coverage)
+            val alpha = coverage + (back + .5f).toInt()
+            if (alpha == coverage) continue
+            val radius = row.radius[i]
+            var zSquared = 2f * max(0f, h) / radius
+            if (radius > halfGap) {
+                val aspect = halfGap / radius
+                zSquared /= aspect * aspect
+            }
+            var gray = light.sample(nx, ny, zSquared)
             if (coverage > 0) {
-                val back = alpha * (255 - coverage) / 255
-                alpha = coverage + back
-                gray = ((front and 255) * coverage + gray * back) / alpha
+                gray = (((front and 255) * coverage + gray * back) / (coverage + back) + .5f).toInt()
             }
             pixels[index] = (alpha shl 24) or (gray * 0x010101)
         }

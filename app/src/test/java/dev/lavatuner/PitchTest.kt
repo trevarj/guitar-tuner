@@ -66,6 +66,106 @@ class PitchTest {
         assertEquals(1, attacks)
     }
 
+    @Test fun recoversTheSameLowStringBelowTheOpeningFloorAfterDamping() {
+        for (rate in listOf(44100, 48000)) {
+            val input = InputFrames(rate, bass = true)
+            val target = hz(37, 440)
+            val random = Random(31)
+            repeat(36) { hop ->
+                val frame = input.next { t ->
+                    val phase = 2 * PI * target * t
+                    val amplitude = if (t < .4) 26.0 else 4.8
+                    amplitude * (sin(phase) + .2 * sin(2 * phase)) + random.nextDouble(-1.2, 1.2)
+                }
+                if (hop in 9..19 || hop >= 26) {
+                    assertEquals("$rate, hop $hop", Signal.Pitch, frame.signal)
+                    assertEquals("$rate, hop $hop", 0.0, cents(frame.frequency, target), 6.0)
+                }
+                if (hop >= 20) assertFalse(frame.attack)
+            }
+        }
+    }
+
+    @Test fun ignoresABriefSubharmonicButFollowsASustainedOctaveChange() {
+        val input = InputFrames(48000, bass = true)
+        val target = hz(37, 440)
+        repeat(64) { hop ->
+            val frame = input.next { t ->
+                val phase = 2 * PI * target * t
+                when {
+                    t >= .9 -> 100 * (sin(phase / 2) + .3 * sin(phase))
+                    t >= .34 && t < .4 -> 100 * (sin(phase) + .3 * sin(phase / 2))
+                    else -> 100 * sin(phase)
+                }
+            }
+            if (hop > 0) assertFalse(frame.attack)
+            if (hop in 8..44 && frame.signal == Signal.Pitch) {
+                assertEquals("hop $hop", target, frame.frequency, 1.4)
+            }
+            if (hop in 30..44 || hop >= 58) {
+                assertEquals("hop $hop", Signal.Pitch, frame.signal)
+                assertEquals("hop $hop", if (hop >= 58) target / 2 else target, frame.frequency, .3)
+            }
+        }
+    }
+
+    @Test fun dropCSharpRejectsAnOctaveLowOnsetButDeepPresetsKeepTheirLowNotes() {
+        val drop = library.first { it.id == "drop-cs" }
+        val dropLow = hz(drop.strings.min(), 440)
+        val guitar = InputFrames(48000, needsExtendedPitchRange(drop, 0, 440))
+        repeat(15) {
+            val frame = guitar.next { t -> 100 * sin(PI * dropLow * t) }
+            assertNotEquals("hop $it", Signal.Pitch, frame.signal)
+        }
+        repeat(20) { hop ->
+            val frame = guitar.next { t -> 100 * sin(2 * PI * dropLow * t) }
+            if (hop >= 5) {
+                assertEquals(Signal.Pitch, frame.signal)
+                assertEquals(dropLow, frame.frequency, .3)
+            }
+        }
+
+        val deep = library.first { it.id == "drop-a" }
+        val low = hz(deep.strings.min(), 440)
+        val extended = InputFrames(48000, needsExtendedPitchRange(deep, 0, 440))
+        repeat(20) { hop ->
+            val frame = extended.next { t -> 100 * sin(2 * PI * low * t) }
+            if (hop >= 8) {
+                assertEquals(Signal.Pitch, frame.signal)
+                assertEquals(low, frame.frequency, .3)
+            }
+        }
+    }
+
+    @Test fun followsAnotherStringWithoutRequiringAnAttack() {
+        val input = InputFrames(48000, bass = true)
+        val low = hz(37, 440)
+        val other = hz(44, 440)
+        repeat(42) { hop ->
+            val frame = input.next { t ->
+                val cycles = low * min(t, .4) + other * max(0.0, t - .4)
+                val phase = 2 * PI * cycles
+                85 * (sin(phase) + .45 * sin(2 * phase))
+            }
+            if (hop > 0) assertFalse(frame.attack)
+            if (hop in 8..19 || hop >= 29) {
+                assertEquals("hop $hop", Signal.Pitch, frame.signal)
+                assertEquals("hop $hop", if (hop >= 29) other else low, frame.frequency, .3)
+            }
+        }
+    }
+
+    @Test fun noiseCannotInheritALowStringLock() {
+        val input = InputFrames(48000, bass = true)
+        val target = hz(37, 440)
+        val random = Random(31)
+        repeat(18) { input.next { t -> 28 * sin(2 * PI * target * t) } }
+        repeat(20) { hop ->
+            val frame = input.next { random.nextDouble(-28.0, 28.0) }
+            if (hop >= 1) assertNotEquals("hop $hop", Signal.Pitch, frame.signal)
+        }
+    }
+
     @Test fun silenceDropsLockAndRequiresANewOnset() {
         val input = InputFrames(48000, bass = true)
         repeat(15) {

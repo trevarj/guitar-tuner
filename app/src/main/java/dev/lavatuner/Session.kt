@@ -30,7 +30,8 @@ class Session(app: Application) : AndroidViewModel(app) {
             store.getBoolean("reduced", false), store.getBoolean("advance", true),
             blobCount = store.getInt("blobCount", DEFAULT_BLOB_COUNT),
             blobSize = store.getInt("blobSizePercent",
-                store.getInt("blobSize", 100).takeUnless { it == 100 } ?: DEFAULT_BLOB_SIZE))
+                store.getInt("blobSize", 100).takeUnless { it == 100 } ?: DEFAULT_BLOB_SIZE),
+            tankDepth = store.getInt("tankDepthPercent", DEFAULT_TANK_DEPTH))
     ).apply { presetDetection.customs = customs }
     var preset by mutableStateOf(engine.preset)
         private set
@@ -44,6 +45,12 @@ class Session(app: Application) : AndroidViewModel(app) {
         private set
     var reading by mutableStateOf(Reading())
         private set
+    internal var displayReading by mutableStateOf(engine.displayReading)
+        private set
+    internal val lavaReading get() = when (reading.cue) {
+        Cue.Quiet, Cue.Mixed, Cue.Hold -> reading
+        else -> displayReading
+    }
     var nextReady by mutableStateOf(false)
         private set
     internal var detectedPreset by mutableStateOf<Preset?>(null)
@@ -51,6 +58,7 @@ class Session(app: Application) : AndroidViewModel(app) {
     private var detectionSince = 0L
     private var pendingBlobCount: Int? = null
     private var pendingBlobSize: Int? = null
+    private var pendingTankDepth: Int? = null
     private var currentPage by mutableStateOf(Page.Dial)
     var page: Page
         get() = currentPage
@@ -59,7 +67,7 @@ class Session(app: Application) : AndroidViewModel(app) {
             val leavingSettings = currentPage == Page.Settings
             currentPage = value
             resetDetectionContext()
-            if (leavingSettings) saveBlobAppearance()
+            if (leavingSettings) saveAppearance()
         }
     private var preparingGuide by mutableStateOf(false)
     var preparing: Boolean
@@ -85,7 +93,7 @@ class Session(app: Application) : AndroidViewModel(app) {
         private set
     private var targetSince = 0L
     val active get() = page == Page.Dial || page == Page.Panel
-    val bass get() = preset.chromatic || preset.strings.any { it + capo < 38 }
+    val bass get() = needsExtendedPitchRange(preset, capo, options.reference)
     val names get() = preset.names
     val selection get() = guide?.index ?: locked
     val mode get() = when {
@@ -170,18 +178,27 @@ class Session(app: Application) : AndroidViewModel(app) {
         sync(true)
     }
 
-    internal fun stageBlobAppearance(count: Int? = null, size: Int? = null) {
+    internal fun stageAppearance(count: Int? = null, size: Int? = null, depth: Int? = null) {
         if (count != null) pendingBlobCount = count
         if (size != null) pendingBlobSize = size
+        if (depth != null) pendingTankDepth = depth
     }
 
-    internal fun saveBlobAppearance() {
+    internal fun saveBlobAppearance() = saveAppearance(options.tankDepth)
+
+    internal fun saveAppearance() {
+        val depth = pendingTankDepth ?: options.tankDepth
+        pendingTankDepth = null
+        saveAppearance(depth)
+    }
+
+    private fun saveAppearance(depth: Int) {
         val count = pendingBlobCount ?: options.blobCount
         val size = pendingBlobSize ?: options.blobSize
         pendingBlobCount = null
         pendingBlobSize = null
-        if (count != options.blobCount || size != options.blobSize) {
-            configure(options.copy(blobCount = count, blobSize = size))
+        if (count != options.blobCount || size != options.blobSize || depth != options.tankDepth) {
+            configure(options.copy(blobCount = count, blobSize = size, tankDepth = depth))
         }
     }
 
@@ -196,7 +213,7 @@ class Session(app: Application) : AndroidViewModel(app) {
                 .putBoolean("advanced", value.advanced).putBoolean("advance", value.autoAdvance)
                 .putBoolean("reduced", value.reducedMotion).putBoolean("haptics", value.haptics)
                 .putInt("blobCount", value.blobCount).putInt("blobSizePercent", value.blobSize)
-                .remove("blobSize").apply()
+                .putInt("tankDepthPercent", value.tankDepth).remove("blobSize").apply()
             sync(retune)
         }
         if (retune && guide != null) leavingGuide { auto(); apply() } else apply()
@@ -241,7 +258,7 @@ class Session(app: Application) : AndroidViewModel(app) {
 
     fun suspendCapture(reason: Input) {
         input = reason
-        engine.clear()
+        engine.clear(keepFeedback = true)
         sync(true)
     }
 
@@ -268,6 +285,7 @@ class Session(app: Application) : AndroidViewModel(app) {
         detectedPreset = engine.presetDetection.suggestion
         guide = engine.guide
         reading = engine.reading
+        displayReading = engine.displayReading
         nextReady = engine.nextReady
         locked = engine.locked
         if (guide?.complete == true) page = Page.Summary

@@ -3,15 +3,19 @@ package dev.lavatuner
 import kotlin.math.*
 
 internal const val DEFAULT_TOLERANCE = 5
+internal const val TARGET_RANGE_CENTS = 160.0
 internal const val DEFAULT_BLOB_COUNT = 7
 internal const val DEFAULT_BLOB_SIZE = 200
+internal const val DEFAULT_TANK_DEPTH = 15
 internal val BLOB_COUNTS = 3..12
 internal val BLOB_SIZES = 65..400 step 5
+internal val TANK_DEPTHS = 5..100 step 5
 
 data class Options(
     val reference: Int = 440, val tolerance: Int = DEFAULT_TOLERANCE, val advanced: Boolean = false,
     val haptics: Boolean = true, val reducedMotion: Boolean = false, val autoAdvance: Boolean = true,
     val blobCount: Int = DEFAULT_BLOB_COUNT, val blobSize: Int = DEFAULT_BLOB_SIZE,
+    val tankDepth: Int = DEFAULT_TANK_DEPTH,
 )
 
 data class Guide(val index: Int, val tuned: Int = 0, val skipped: Int = 0, val complete: Boolean = false) {
@@ -51,12 +55,14 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
         private set
     var reading = Reading()
         private set
+    private val feedback = PitchFeedback()
+    internal val displayReading get() = feedback.reading
     var nextReady = false
         private set
     var confirmations = 0
         private set
     private val fixed get() = guide?.index ?: locked
-    private var dwell: Long? = null
+    private var dwellMillis = -1L
     private var success: Long? = null
     private var attackNote: Int? = null
     private var attackIndex: Int? = null
@@ -69,6 +75,10 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
     private var votes = 0
     private var smooth = 0.0
     internal val presetDetection = PresetDetection(preset)
+
+    private companion object {
+        const val MAX_WEAK_GAP = 80L
+    }
 
     fun select(value: Preset) {
         preset = value
@@ -124,12 +134,12 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
         clear()
     }
 
-    fun clear() {
+    fun clear(keepFeedback: Boolean = false) {
         presetDetection.reset()
         attackNote = null
         attackIndex = null
         lastEligiblePitch = -1000L
-        dwell = null
+        dwellMillis = -1L
         nextReady = false
         lastAlert = null
         success = null
@@ -138,6 +148,7 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
         lastPitch = -1000L
         attackTime = -1000L
         reading = Reading(fixed, fixed?.let { preset.strings[it] + capo })
+        feedback.reset(reading, keepFeedback)
     }
 
     private fun closest(frequency: Double): Int {
@@ -166,7 +177,8 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
             advance(false)
             return
         }
-        if (now - lastFrame !in 1..100) dwell = null
+        val previousFrame = lastFrame
+        if (now - previousFrame !in 1..100) dwellMillis = -1L
         lastFrame = now
         val acceptablePitch = frame.signal == Signal.Pitch && frame.confidence >= .87
         val softOnset = fixed == null && acceptablePitch && now - lastPitch >= 230
@@ -175,11 +187,11 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
             attackNote = null
             attackIndex = null
             lastEligiblePitch = -1000L
-            dwell = null
+            dwellMillis = -1L
             smooth = 0.0
         }
         if (!acceptablePitch) {
-            dwell = null
+            if (frame.signal != Signal.Weak || now - lastPitch > MAX_WEAK_GAP) dwellMillis = -1L
             if (now - lastPitch < 230 && reading.measured != null && frame.signal != Signal.Mixed) {
                 reading = reading.copy(cue = Cue.Hold, offset = null)
             } else {
@@ -198,15 +210,17 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
         val index = if (preset.chromatic) null else closest(measured)
         val note = index?.let { preset.strings[it] + capo } ?: heard
         if (note != reading.note || index != reading.index) {
-            dwell = null
+            dwellMillis = -1L
             smooth = measured
             lastAlert = null
         }
+        if (lastPitch != previousFrame && now - lastPitch > MAX_WEAK_GAP) dwellMillis = -1L
+        val pitchContinues = lastPitch == previousFrame
         lastPitch = now
         val target = hz(note, options.reference)
         val raw = cents(measured, target)
         val recentAttack = now - attackTime in 0..250
-        val nearTarget = abs(raw) <= 160
+        val nearTarget = abs(raw) <= TARGET_RANGE_CENTS
         if (recentAttack && nearTarget) {
             attackNote = note
             attackIndex = index
@@ -219,15 +233,19 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
         val delta = cents(smooth, target)
         val tolerance = options.tolerance + 1e-9
         val within = abs(raw) <= tolerance && abs(delta) <= tolerance
-        if (!within || !eligible) dwell = null
-        else if (dwell == null) dwell = now
+        dwellMillis = when {
+            !within || !eligible -> -1L
+            dwellMillis < 0 -> 0L
+            pitchContinues -> dwellMillis + (now - previousFrame)
+            else -> dwellMillis
+        }
         val confirmationMillis = if (fixed == null) 400L else 600L
         val cue = when {
             abs(raw) >= 700 -> Cue.Check
-            abs(raw) > 160 -> if (fixed != null) Cue.Mismatch else Cue.Check
+            !nearTarget -> if (fixed != null) Cue.Mismatch else Cue.Check
             !eligible && within -> Cue.Fresh
             abs(raw) > tolerance -> if (raw < 0) Cue.Up else Cue.Down
-            now - (dwell ?: now) < confirmationMillis -> Cue.Settling
+            dwellMillis < confirmationMillis -> Cue.Settling
             else -> Cue.Verified
         }
         if (cue == Cue.Verified) {
@@ -242,5 +260,6 @@ class Tuning(preset: Preset = library.first(), options: Options = Options()) {
             }
         } else if (abs(raw) > options.tolerance + 4) lastAlert = null
         reading = Reading(index, note, smooth, delta, cue, heardNote = heard)
+        feedback.accept(reading, now, options.tolerance)
     }
 }

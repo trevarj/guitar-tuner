@@ -174,7 +174,7 @@ private fun Selector(name: String, labels: List<String>, index: Int, select: (In
 @Composable
 private fun Preferences(s: Session) {
     val o = s.options
-    DisposableEffect(s) { onDispose { s.saveBlobAppearance() } }
+    DisposableEffect(s) { onDispose { s.saveAppearance() } }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Label("Tuning tolerance")
         val values = listOf(1, 2, 3, 5)
@@ -189,10 +189,13 @@ private fun Preferences(s: Session) {
         HorizontalDivider(color = Line)
         Label("Appearance", Modifier.semantics { heading() })
         AppearanceSlider("Blob count", o.blobCount, BLOB_COUNTS, "", s::saveBlobAppearance) {
-            s.stageBlobAppearance(count = it)
+            s.stageAppearance(count = it)
         }
         AppearanceSlider("Blob size", o.blobSize, BLOB_SIZES, "%", s::saveBlobAppearance) {
-            s.stageBlobAppearance(size = it)
+            s.stageAppearance(size = it)
+        }
+        AppearanceSlider("Tank depth", o.tankDepth, TANK_DEPTHS, "%") {
+            s.stageAppearance(depth = it)
         }
         HorizontalDivider(color = Line)
         Label("Listening and privacy")
@@ -204,7 +207,7 @@ private fun Preferences(s: Session) {
 @Composable
 private fun AppearanceSlider(
     label: String, initial: Int, range: IntProgression, unit: String,
-    finished: () -> Unit, change: (Int) -> Unit,
+    finished: (() -> Unit)? = null, change: (Int) -> Unit,
 ) {
     var value by remember { mutableIntStateOf(initial) }
     val display = "$value$unit"

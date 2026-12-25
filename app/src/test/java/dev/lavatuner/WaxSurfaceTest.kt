@@ -32,8 +32,9 @@ class WaxSurfaceTest {
     }
 
     @Test fun rotatedBentWaxKeepsItsRimAndReflectionsBetweenGlassAndNativePixels() {
-        val lobe = WaxLobe()
-        lobe.place(circle, .117f, -.72f, .48f, .21f, -39f, 3.2f, .43f, 1f)
+        val body = WaxParcel(.48f, .21f, .43f)
+        val lobe = body.lobe
+        lobe.place(circle, .117f, -.72f, body.width, body.height, -39f, 3.2f, body.depth, 1f)
         val data = FloatArray(2 * LOBE_FLOATS)
         lobe.pack(data, 1)
         val j = LOBE_FLOATS
@@ -52,27 +53,52 @@ class WaxSurfaceTest {
         }
 
         val row = WaxRow(1080)
+        val ramp = IntArray(32*32) { 60 + 4 * (it % 32) + 2 * (it / 32) }
+        val scan = WaxSurface(row.size, 1, WaxLight(ramp, 32))
+        val bodies = arrayOf(body)
+        val contacts = WaxContacts(bodies)
         val step = 1f / row.size
         val start = -.5f + step / 2
+        var sawFractionalRim = false
         for (y in listOf(-.78f, -.72f, -.66f)) {
             row.clear()
             lobe.deposit(row, start, y, step)
+            scan.shade(bodies, contacts, 1, core, 0f, -.5f, y - step / 2)
             val left = row.height.indexOfFirst { it > 0f }
             val right = row.height.indexOfLast { it > 0f }
             assertTrue(left >= 0 && right > left)
-            for (i in listOf(left, (left + right) / 2, right)) {
+            for (i in listOf(left - 1, left, (left + right) / 2, right, right + 1)) {
                 val x = start + i * step
-                assertEquals(row.height[i], height(x, y), .01f * step)
+                val h = height(x, y)
+                assertEquals(row.height[i], h, .01f * step)
                 val nx = (height(x-step, y) - height(x+step, y)) / (2 * step)
                 val ny = (height(x, y-step) - height(x, y+step)) / (2 * step)
                 assertEquals(row.nx[i], nx, .001f)
                 assertEquals(row.ny[i], ny, .001f)
+
+                val opacity = (.5f + h / (step * (abs(nx) + abs(ny)))).coerceIn(0f, 1f)
+                val pixel = scan.pixels[i]
+                val alpha = pixel ushr 24
+                assertEquals(opacity * 255f, alpha.toFloat(), 1f)
+                if (alpha in 1..254) sawFractionalRim = true
+                if (alpha > 0) {
+                    val aspect = min(1f, contacts.halfGap / data[j+10])
+                    val z2 = 2f * max(0f, h) / (data[j+10] * aspect * aspect)
+                    val inv = 1f / max(.035f, nx*nx + ny*ny + z2)
+                    val scale = 32 * STUDIO_SCALE * sqrt(inv)
+                    val roll = max(0f, 1f - 2.4f * z2 * inv)
+                    val fromRamp = 60f + 4f * (15.5f + nx*scale) + 2f * (15.5f + ny*scale)
+                    assertEquals(fromRamp - roll*roll * STUDIO_RIM_SHADE, (pixel and 255).toFloat(), 1f)
+                }
             }
         }
+        assertTrue(sawFractionalRim)
     }
 
     @Test fun aTouchingPairGrowsOneOpaqueWaistThatPinchesOffContinuouslyAtBothSizes() {
-        val bodies = arrayOf(WaxParcel(.14f, .14f, .2f), WaxParcel(.14f, .14f, .27f))
+        val a = WaxParcel(.14f, .14f, .30f)
+        val b = WaxParcel(.14f, .14f, .88f)
+        val bodies = arrayOf(a, b)
         val contacts = WaxContacts(bodies)
         for (size in listOf(DEFAULT_BLOB_SIZE, BLOB_SIZES.last)) {
             val diameter = .14f * 1.072f * size / 100f
@@ -80,8 +106,8 @@ class WaxSurfaceTest {
             var widest = 0
             for (step in 0..10) {
                 val distance = diameter * (1f + step * .02f)
-                bodies[0].lobe.place(circle, -distance/2, 0f, diameter, diameter, 0f, 0f, .2f, 0f)
-                bodies[1].lobe.place(circle, distance/2, 0f, diameter, diameter, 0f, 0f, .27f, 0f)
+                a.lobe.place(circle, -distance/2, 0f, diameter, diameter, 0f, 0f, a.depth, 0f)
+                b.lobe.place(circle, distance/2, 0f, diameter, diameter, 0f, 0f, b.depth, 0f)
                 surface.shade(bodies, contacts, 2, core, 0f, -.5f, -.5f)
                 val waist = (0 until n).count { surface.pixels[it*n + n/2] ushr 24 >= 128 }
                 if (step == 0) {
@@ -99,12 +125,32 @@ class WaxSurfaceTest {
         }
     }
 
+    @Test fun shallowGlassFlattensTheProfileOfWideWaxWithoutShrinkingItsSilhouette() {
+        val b = WaxParcel(.98f, .68f, .5f)
+        val bodies = arrayOf(b)
+        val contacts = WaxContacts(bodies, TANK_DEPTHS.first)
+        b.lobe.place(circle, 0f, 0f, b.width, b.height, 0f, 0f, b.depth, 0f)
+        val scan = WaxSurface(1001, 1, WaxLight(IntArray(32*32) { 170 }, 32))
+        val top = -.5f / scan.width
+        scan.shade(bodies, contacts, 1, core, 0f, -.5f, top)
+        val shallow = scan.pixels.copyOf()
+        contacts.configure(TANK_DEPTHS.last)
+        scan.shade(bodies, contacts, 1, core, 0f, -.5f, top)
+        val deep = scan.pixels
+
+        for (i in deep.indices) assertEquals(shallow[i] ushr 24, deep[i] ushr 24)
+        assertEquals(170, shallow[500] and 255)
+        assertEquals(170, deep[500] and 255)
+        assertEquals(255, shallow[975] ushr 24)
+        assertTrue((shallow[975] and 255) - (deep[975] and 255) >= 8)
+    }
+
     @Test fun buriedBeadLeavesNoInternalRingButACloserDepthKeepsItsOwnRim() {
         val base = WaxParcel(.68f, .68f, .12f)
         val bead = WaxParcel(.12f, .12f, .20f)
-        val foreground = WaxParcel(.12f, .12f, .78f)
+        val foreground = WaxParcel(.12f, .12f, .94f)
         val bodies = arrayOf(base, bead, foreground)
-        val contacts = WaxContacts(bodies)
+        val contacts = WaxContacts(bodies, TANK_DEPTHS.last)
         for (b in bodies) b.lobe.place(circle, 0f, 0f, b.width, b.height, 0f, 0f, b.depth, 0f)
         surface.shade(bodies, contacts, 1, core, 0f, -.5f, -.5f)
         val single = surface.pixels.copyOf()
@@ -116,6 +162,25 @@ class WaxSurfaceTest {
         assertEquals(255, surface.pixels[rim] ushr 24)
         surface.shade(bodies, contacts, 1, core, 0f, -.5f, -.5f)
         assertArrayEquals(single, surface.pixels)
+    }
+
+    @Test fun shallowGlassJoinsLayersThatDeepGlassKeepsApartUntilConvergence() {
+        val bodies = arrayOf(WaxParcel(.28f, .28f, .04f), WaxParcel(.28f, .28f, .95f))
+        val contacts = WaxContacts(bodies, TANK_DEPTHS.last)
+        for ((i, b) in bodies.withIndex()) {
+            b.lobe.place(circle, if (i == 0) -.145f else .145f, 0f, b.width, b.height, 0f, 0f, b.depth, 0f)
+        }
+        surface.shade(bodies, contacts, 2, core, 0f, -.5f, -.5f)
+        assertEquals(0, surface.pixels[n*n/2] ushr 24)
+        surface.shade(bodies, contacts, 2, core, .22f, -.5f, -.5f)
+        val waist = surface.pixels[n*n/2]
+        assertEquals(255, waist ushr 24)
+        assertEquals(170, waist and 255)
+
+        contacts.configure(TANK_DEPTHS.first)
+        surface.shade(bodies, contacts, 2, core, 0f, -.5f, -.5f)
+        assertEquals(255, surface.pixels[n*n/2] ushr 24)
+        assertEquals(170, surface.pixels[n*n/2] and 255)
     }
 
     @Test fun theJoinedSurfaceHasOneContinuousNormalAcrossTheFormerRims() {
@@ -132,6 +197,27 @@ class WaxSurfaceTest {
         }
         assertEquals(0f, row.nx[row.size/2], .001f)
         assertTrue(row.nx.first() < -.6f && row.nx.last() > .6f)
+    }
+
+    @Test fun theCenteredWaxKeepsItsTankDepthAsItLocks() {
+        val bodies = emptyArray<WaxParcel>()
+        val scan = WaxSurface(1001, 1, WaxLight(IntArray(32*32) { 170 }, 32))
+        val top = -.5f / scan.width
+        val contacts = WaxContacts(bodies, Options().tankDepth)
+        core.place(circle, 0f, 0f, .6f, .6f, 0f, 0f, .61f, 0f)
+        val rim = 785
+
+        scan.shade(bodies, contacts, 0, core, .65f, -.5f, top)
+        val gathering = scan.pixels.copyOf()
+        scan.shade(bodies, contacts, 0, core, 1f, -.5f, top)
+        val locked = scan.pixels.copyOf()
+        assertArrayEquals(gathering, locked)
+
+        contacts.configure(TANK_DEPTHS.last)
+        scan.shade(bodies, contacts, 0, core, 1f, -.5f, top)
+        for (i in locked.indices) assertEquals(locked[i] ushr 24, scan.pixels[i] ushr 24)
+        assertEquals(255, locked[rim] ushr 24)
+        assertTrue((locked[rim] and 255) - (scan.pixels[rim] and 255) >= 8)
     }
 
     @Test fun theAssembledSphereBreathesWithoutMovingItsPoleOrSplitting() {

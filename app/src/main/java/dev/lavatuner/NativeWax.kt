@@ -16,7 +16,8 @@ import android.graphics.Shader
 internal class NativeWax(
     map: Bitmap, private val bodies: Array<out WaxParcel>, contacts: WaxContacts,
 ) {
-    private val field = RuntimeShader(program(bodies, contacts))
+    private val field = RuntimeShader(program(contacts))
+    private val hasBackPlane = contacts.deepestSplit < bodies.size
     private val data = FloatArray((bodies.size + 1) * LOBE_FLOATS)
     private val paint = Paint().apply { shader = field }
 
@@ -25,6 +26,12 @@ internal class NativeWax(
         studio.filterMode = BitmapShader.FILTER_MODE_LINEAR
         field.setInputShader("studio", studio)
         field.setFloatUniform("side", map.width.toFloat())
+        configure(contacts)
+    }
+
+    fun configure(contacts: WaxContacts) {
+        field.setFloatUniform("halfGap", contacts.halfGap)
+        if (hasBackPlane) field.setIntUniform("planeBreak", contacts.planeBreak)
     }
 
     fun draw(canvas: Canvas, left: Float, top: Float, width: Float, aspect: Float,
@@ -44,25 +51,28 @@ internal class NativeWax(
  * once, so changing count, zoom or pitch never recompiles the program. Only
  * plane boundaries can sample a light; hidden planes can exit altogether.
  */
-private fun program(bodies: Array<out WaxParcel>, contacts: WaxContacts): String {
+private fun program(contacts: WaxContacts): String {
+    val order = contacts.order
     val stride = LOBE_FLOATS / 4
     fun arguments(i: Int): String {
         val j = i * stride
         return "lobes[$j], lobes[${j+1}], lobes[${j+2}]"
     }
     val planes = buildString {
-        val order = contacts.order
         for ((k, i) in order.withIndex()) {
             appendLine("if (bodyCount > $i) layer = deposit(p, layer, ${arguments(i)});")
-            if (k == order.lastIndex || bodies[i].lobe.plane != bodies[order[k+1]].lobe.plane) {
+            val split = k + 1
+            if (split in contacts.deepestSplit until order.size) {
                 appendLine("""
-                    if (wet == 0.0) {
-                        color += (1.0 - color.a) * illuminate(layer);
-                        if (color.a >= 1.0) return half4(color);
-                    } else {
-                        visible = behind(visible, layer);
+                    if (planeBreak == $split) {
+                        if (wet == 0.0) {
+                            color = illuminate(layer);
+                            if (color.a >= 1.0) return half4(color);
+                        } else {
+                            visible = layer;
+                        }
+                        layer = float4(0.0);
                     }
-                    layer = float4(0.0);
                 """)
             }
         }
@@ -72,13 +82,15 @@ private fun program(bodies: Array<out WaxParcel>, contacts: WaxContacts): String
         uniform float side;
         uniform float pixels;
         uniform float wet;
+        uniform float halfGap;
         uniform int bodyCount;
-        uniform float4 lobes[${(bodies.size + 1) * stride}];
+        ${if (contacts.deepestSplit < order.size) "uniform int planeBreak;" else ""}
+        uniform float4 lobes[${(order.size + 1) * stride}];
 
         // xy = negative height gradient, z = height, w = radius (zero if empty).
         float4 joinWax(float4 a, float4 b, float softness) {
             if (a.w == 0.0) return b;
-            float blend = 0.94 * min(a.w, b.w) * softness;
+            float blend = $WAX_BLEND * min(a.w, b.w) * softness;
             float delta = b.z - a.z;
             if (delta <= -blend) return a;
             if (delta >= blend) return b;
@@ -117,10 +129,14 @@ private fun program(bodies: Array<out WaxParcel>, contacts: WaxContacts): String
             float coverage = saturate(0.5 + surface.z * pixels / slope);
             if (coverage == 0.0) return float4(0.0);
             float z2 = 2.0 * max(0.0, surface.z) / surface.w;
+            if (surface.w > halfGap) {
+                float aspect = halfGap / surface.w;
+                z2 /= aspect * aspect;
+            }
             float inv = 1.0 / max(0.035, dot(surface.xy, surface.xy) + z2);
-            float2 lookup = side * (0.5 + 0.385 * surface.xy * sqrt(inv));
+            float2 lookup = side * (0.5 + $STUDIO_SCALE * surface.xy * sqrt(inv));
             float roll = max(0.0, 1.0 - 2.4 * z2 * inv);
-            float gray = studio.eval(lookup).b - roll * roll * (34.0 / 255.0);
+            float gray = max(0.0, studio.eval(lookup).b - roll * roll * ($STUDIO_RIM_SHADE / 255.0));
             return float4(gray, gray, gray, 1.0) * coverage;
         }
 
@@ -130,9 +146,12 @@ private fun program(bodies: Array<out WaxParcel>, contacts: WaxContacts): String
                 float4 layer = float4(0.0);
                 float4 color = float4(0.0);
                 $planes
-                if (wet == 0.0) return half4(color);
+                if (wet == 0.0) return half4(color + (1.0 - color.a) * illuminate(layer));
+                visible = behind(visible, layer);
+            } else if (wet == 0.0) {
+                return half4(0.0);
             }
-            visible = deposit(p, visible, ${arguments(bodies.size)});
+            visible = deposit(p, visible, ${arguments(order.size)});
             return half4(illuminate(visible));
         }
     """

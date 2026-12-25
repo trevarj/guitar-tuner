@@ -7,7 +7,7 @@ import kotlin.math.abs
 class LavaMotionTest {
     private val quiet = Reading()
     private val lock = Reading(note = 40, measured = 82.4, offset = 0.0, cue = Cue.Verified, heardNote = 40)
-    private val wide = lock.copy(offset = 38.0, cue = Cue.Down)
+    private val wide = lock.copy(offset = 90.0, cue = Cue.Down)
     private val near = lock.copy(offset = -10.0, cue = Cue.Up)
     private val held = lock.copy(offset = null, cue = Cue.Hold)
 
@@ -24,7 +24,7 @@ class LavaMotionTest {
         assertEquals(0f, wax.pull, 0f)
     }
 
-    @Test fun clearedLiveMarkerAndNoisyRoomDoNotBreakGreenLock() {
+    @Test fun clearedLiveMarkerKeepsTheLastResultWhileTheWaxDissipates() {
         val tuner = Tuning()
         val wax = LavaMotion()
         for (i in 0..120) {
@@ -37,15 +37,19 @@ class LavaMotionTest {
         assertEquals(Cue.Hold, tuner.reading.cue)
         assertNotNull(tuner.reading.heardNote)
         wax.step(tuner.reading)
-        for (i in 0..120) {
+        for (i in 0..240) {
             val signal = when (i % 3) { 0 -> Signal.Quiet; 1 -> Signal.Weak; else -> Signal.Mixed }
             tuner.feed(Frame(2700L + 20L * i, signal))
             assertNull(tuner.reading.marker)
             assertNull(tuner.reading.measured)
             wax.step(tuner.reading)
-            assertEquals(0x67cc8c, wax.tint)
-            assertEquals(1f, wax.pull, .001f)
+            assertEquals(40, tuner.displayReading.heardNote)
+            assertEquals(Cue.Verified, tuner.displayReading.cue)
+            if (i < 12) assertEquals(0x67cc8c, wax.tint)
+            if (i == 44) assertTrue(wax.pull in .35f..0.85f)
         }
+        assertEquals(0f, wax.pull, .002f)
+        assertEquals(0xf44255, wax.tint)
     }
 
     @Test fun shortDropoutsKeepAmberAndDoNotRearmSustain() {
@@ -57,38 +61,43 @@ class LavaMotionTest {
             repeat(10) { wax.step(held) }
             wax.step(near)
         }
-        repeat(90) { wax.step(quiet) }
+        repeat(13) { wax.step(quiet) }
         assertEquals(0xefa045, amber)
         assertEquals(amber, wax.tint)
         assertEquals(pull, wax.pull, .001f)
         wax.step(near)
-        assertTrue(wax.pull < pull && wax.pull > pull - .01f)
+        assertEquals(pull, wax.pull, .001f)
     }
 
-    @Test fun rapidRetargetAndAnotherDropoutCannotRestartSlowRelease() {
+    @Test fun theObservedSharpDropCSharpWarmsAndConvergesAsItApproaches() {
         val wax = LavaMotion()
-        repeat(120) { wax.step(lock) }
+        val sharp = Reading(note = 37, measured = 70.59, offset = 32.0, cue = Cue.Down, heardNote = 37)
+        wax.step(sharp, still = true)
+        val farPull = wax.pull
+        val farWarmth = (wax.tint shr 8) and 255
+        assertTrue(farPull in .25f..0.70f)
+        assertTrue(farWarmth > 95)
+        wax.step(sharp.copy(measured = 69.94, offset = 16.0), still = true)
+        assertTrue(wax.pull > farPull)
+        assertTrue(((wax.tint shr 8) and 255) > farWarmth)
+        val nearPull = wax.pull
+        wax.step(sharp.copy(measured = 69.30, offset = 0.0, cue = Cue.Fresh), still = true)
+        assertTrue(wax.pull > nearPull && wax.pull < ISOLATED)
+        assertNotEquals(0x67cc8c, wax.tint)
+    }
+
+    @Test fun aRepluckedStringFollowsTheNewOffsetWithoutResettingTheTank() {
+        val wax = LavaMotion()
+        wax.step(near, still = true)
         repeat(40) { wax.step(quiet) }
-        for (i in 0 until 66) {
-            val previous = wax.pull
-            val color = wax.tint
-            wax.step(when {
-                i in 12..30 -> held
-                i % 2 == 0 -> wide
-                else -> near
-            })
-            assertTrue(wax.pull < previous)
-            assertTrue(previous - wax.pull < .025f)
-            for (shift in 0..16 step 8) {
-                assertTrue(abs(((color shr shift) and 255) - ((wax.tint shr shift) and 255)) <= 4)
-            }
-            if (i == 32) assertEquals(.5f, wax.pull, .01f)
-        }
-        assertEquals(0f, wax.pull, .001f)
-        assertEquals(0xf44255, wax.tint)
-        repeat(120) { wax.step(quiet) }
-        assertEquals(.97f * 15 / 22, wax.pull, .001f)
-        assertEquals(0xefa045, wax.tint)
+        val spread = wax.pull
+        val sharp = near.copy(offset = 32.0, cue = Cue.Down)
+        wax.step(sharp)
+        assertTrue(abs(wax.pull - spread) < .02f)
+        repeat(90) { wax.step(sharp) }
+        val expected = LavaMotion().apply { step(sharp, still = true) }
+        assertEquals(expected.pull, wax.pull, .001f)
+        assertEquals(expected.tint, wax.tint)
     }
 
     @Test fun confirmationAcceleratesThePullAndFadesGreenDuringTheMerge() {
@@ -118,30 +127,24 @@ class LavaMotionTest {
     @Test fun confirmationTurnsAnOngoingReleaseAroundWithoutSnapping() {
         val wax = LavaMotion()
         wax.step(lock, still = true)
-        repeat(30) { wax.step(quiet) }
-        repeat(20) { wax.step(wide) }
-        assertTrue(wax.releasing)
+        repeat(45) { wax.step(quiet) }
         val spread = wax.pull
         wax.step(lock)
-        assertFalse(wax.releasing)
         assertTrue(abs(spread - wax.pull) < .025f)
         repeat(30) { wax.step(lock) }
         assertTrue(wax.pull > .94f)
     }
 
-    @Test fun reducedMotionCancelsReleaseAndKeepsLastAcceptedState() {
+    @Test fun reducedMotionShowsTheIdlePoseWhenTheSignalClears() {
         val wax = LavaMotion()
-        wax.step(lock, still = true)
-        repeat(30) { wax.step(quiet) }
-        repeat(12) { wax.step(near) }
-        assertTrue(wax.releasing)
-        wax.step(quiet, still = true)
-        assertFalse(wax.releasing)
-        assertEquals(0xefa045, wax.tint)
-        assertEquals(.97f * 15 / 22, wax.pull, .001f)
         wax.step(lock, still = true)
         assertEquals(0x67cc8c, wax.tint)
         assertEquals(1f, wax.pull, 0f)
+        wax.step(held, still = true)
+        assertEquals(0x67cc8c, wax.tint)
+        wax.step(quiet, still = true)
+        assertEquals(0xf44255, wax.tint)
+        assertEquals(0f, wax.pull, 0f)
     }
 
     @Test fun gatheringAndReleasingNeverRotateThePathToTheDialCenter() {
@@ -167,14 +170,13 @@ class LavaMotionTest {
                 last = next
             }
             assertEquals(0f, last, 0f)
-            repeat(30) { wax.step(quiet) }
-            repeat(66) {
-                wax.step(wide)
+            repeat(240) {
+                wax.step(quiet)
                 val next = distance()
                 assertTrue(next >= last)
                 last = next
             }
-            assertEquals(start, last, .00001f)
+            assertEquals(start, last, .001f)
         }
     }
 }
