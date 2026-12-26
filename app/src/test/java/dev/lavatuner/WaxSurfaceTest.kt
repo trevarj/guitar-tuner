@@ -220,6 +220,113 @@ class WaxSurfaceTest {
         assertTrue((locked[rim] and 255) - (scan.pixels[rim] and 255) >= 8)
     }
 
+    @Test fun coloredRimsKeepTheirCoverageAndCompositeEveryChannelOverTheRearPlane() {
+        val front = WaxParcel(.25f, .25f, .95f)
+        val rear = WaxParcel(.76f, .76f, .04f)
+        for (b in arrayOf(front, rear)) b.lobe.place(circle, 0f, 0f, b.width, b.height, 0f, 0f, b.depth, 0f)
+        val scan = WaxSurface(n, 1, WaxLight(IntArray(32*32) { 170 }, 32))
+        val stage = FrostedStage(1, 1, intArrayOf(0xff282828.toInt()))
+        fun render(material: LavaMaterial, vararg bodies: WaxParcel): IntArray {
+            scan.shade(bodies, WaxContacts(bodies, TANK_DEPTHS.last), bodies.size, core, 0f,
+                -.5f, -.5f / n, material, frost = stage)
+            return scan.pixels.copyOf()
+        }
+        val classic = render(LavaMaterial.Classic, front)
+        val rim = classic.indexOfFirst { it ushr 24 in 30..225 }
+        assertTrue(rim >= 0)
+        val alpha = classic[rim] ushr 24
+        for (material in LavaMaterial.entries) {
+            val face = render(material, front)
+            for (i in face.indices) assertEquals(classic[i] ushr 24, face[i] ushr 24)
+            val a = face[rim]
+            val b = render(material, rear)[rim]
+            val joined = render(material, front, rear)[rim]
+            assertEquals(255, joined ushr 24)
+            for (shift in 0..16 step 8) {
+                val expected = ((a ushr shift and 255) * alpha + (b ushr shift and 255) * (255 - alpha)) / 255f
+                assertEquals(expected, (joined ushr shift and 255).toFloat(), .51f)
+            }
+        }
+    }
+
+    @Test fun onlyFrostPicksUpBroadStageTonesAndItNeverDimsTheEmission() {
+        val scan = WaxSurface(40, 80, WaxLight(IntArray(32*32) { 170 }, 32))
+        val stage = FrostedStage(1, 2, intArrayOf(0xff181818.toInt(), 0xff646464.toInt()))
+        val bodies = emptyArray<WaxParcel>()
+        val contacts = WaxContacts(bodies)
+        core.place(circle, 0f, 0f, .6f, .6f, 0f, 0f, .6f, 0f)
+        fun pole(row: Int, material: LavaMaterial): Int {
+            scan.shade(bodies, contacts, 0, core, 1f, -20.5f/40, -(row + .5f)/40,
+                material, tint = 0x67cc8c, frost = stage)
+            return scan.pixels[row*40 + 20]
+        }
+        for (material in listOf(LavaMaterial.Subsurface, LavaMaterial.Polyethylene, LavaMaterial.Emissive)) {
+            assertEquals(pole(10, material), pole(70, material))
+        }
+        val emission = pole(10, LavaMaterial.Emissive)
+        val dark = pole(10, LavaMaterial.FrostedGlass)
+        val middle = pole(39, LavaMaterial.FrostedGlass)
+        val light = pole(70, LavaMaterial.FrostedGlass)
+        assertEquals(255, dark ushr 24)
+        for (shift in 0..16 step 8) assertTrue((dark ushr shift and 255) >= (emission ushr shift and 255))
+        assertTrue((dark and 255) + 10 < (middle and 255))
+        assertTrue((middle and 255) + 10 < (light and 255))
+        assertTrue((dark ushr 8 and 255) > (dark ushr 16 and 255))
+    }
+
+    @Test fun thinnerBacklitWaxBrightensButStaysOpaque() {
+        val bodies = emptyArray<WaxParcel>()
+        val contacts = WaxContacts(bodies, TANK_DEPTHS.last)
+        core.place(circle, 0f, 0f, .6f, .6f, 0f, 0f, .6f, 0f)
+        surface.shade(bodies, contacts, 0, core, 1f, -.5f, -.5f, LavaMaterial.Subsurface)
+        val center = n*n/2
+        val deep = surface.pixels[center]
+        val lit = surface.pixels[center - 60*n]
+        val shadow = surface.pixels[center + 60*n]
+        assertEquals(255, lit ushr 24)
+        assertTrue((lit ushr 16 and 255) > (shadow ushr 16 and 255) + 30)
+        contacts.configure(TANK_DEPTHS.first)
+        surface.shade(bodies, contacts, 0, core, 1f, -.5f, -.5f, LavaMaterial.Subsurface)
+        val shallow = surface.pixels[center]
+        assertEquals(255, shallow ushr 24)
+        assertTrue((shallow ushr 16 and 255) > (deep ushr 16 and 255) + 10)
+    }
+
+    @Test fun polyethyleneStaysMilkyWhiteAcrossPitchColors() {
+        val scan = WaxSurface(40, 40, WaxLight(IntArray(32*32) { 170 }, 32))
+        val bodies = emptyArray<WaxParcel>()
+        val contacts = WaxContacts(bodies)
+        core.place(circle, 0f, 0f, .6f, .6f, 0f, 0f, .6f, 0f)
+        fun pole(tint: Int): Int {
+            scan.shade(bodies, contacts, 0, core, 1f, -.5f, -.5f, LavaMaterial.Polyethylene, tint)
+            return scan.pixels[20*40 + 20]
+        }
+        val red = pole(0xf44255)
+        assertEquals(red, pole(0x67cc8c))
+        assertEquals(255, red ushr 24)
+        val gray = red and 255
+        assertTrue(gray in 190..245)
+        assertEquals(gray * 0x010101, red and 0xffffff)
+    }
+
+    @Test fun machiningBreaksUpHighlightsWithoutShimmerInTheTinyGlassCopy() {
+        val bodies = emptyArray<WaxParcel>()
+        val contacts = WaxContacts(bodies)
+        fun variation(width: Int): Int {
+            val scan = WaxSurface(width, 1, WaxLight(IntArray(32*32) { 240 }, 32))
+            val values = (0..15).map {
+                val y = it / 1000f
+                core.place(circle, 0f, y, .6f, .6f, 0f, 0f, .6f, 0f)
+                scan.shade(bodies, contacts, 0, core, 1f, -.5f - .5f/width, y - .5f/width,
+                    LavaMaterial.Polyethylene)
+                scan.pixels[width/2] and 255
+            }
+            return values.max() - values.min()
+        }
+        assertEquals(0, variation(20))
+        assertTrue(variation(960) > 5)
+    }
+
     @Test fun theAssembledSphereBreathesWithoutMovingItsPoleOrSplitting() {
         val row = WaxRow(201)
         var narrow = row.size

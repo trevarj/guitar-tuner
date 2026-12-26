@@ -31,7 +31,10 @@ class Session(app: Application) : AndroidViewModel(app) {
             blobCount = store.getInt("blobCount", DEFAULT_BLOB_COUNT),
             blobSize = store.getInt("blobSizePercent",
                 store.getInt("blobSize", 100).takeUnless { it == 100 } ?: DEFAULT_BLOB_SIZE),
-            tankDepth = store.getInt("tankDepthPercent", DEFAULT_TANK_DEPTH))
+            tankDepth = store.getInt("tankDepthPercent", DEFAULT_TANK_DEPTH),
+            lavaMaterial = store.getString("lavaMaterial", null).let { saved ->
+                LavaMaterial.entries.firstOrNull { it.name == saved } ?: LavaMaterial.Classic
+            })
     ).apply { presetDetection.customs = customs }
     var preset by mutableStateOf(engine.preset)
         private set
@@ -213,7 +216,8 @@ class Session(app: Application) : AndroidViewModel(app) {
                 .putBoolean("advanced", value.advanced).putBoolean("advance", value.autoAdvance)
                 .putBoolean("reduced", value.reducedMotion).putBoolean("haptics", value.haptics)
                 .putInt("blobCount", value.blobCount).putInt("blobSizePercent", value.blobSize)
-                .putInt("tankDepthPercent", value.tankDepth).remove("blobSize").apply()
+                .putInt("tankDepthPercent", value.tankDepth).putString("lavaMaterial", value.lavaMaterial.name)
+                .remove("blobSize").apply()
             sync(retune)
         }
         if (retune && guide != null) leavingGuide { auto(); apply() } else apply()

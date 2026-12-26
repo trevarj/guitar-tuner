@@ -11,11 +11,19 @@ internal val BLOB_COUNTS = 3..12
 internal val BLOB_SIZES = 65..400 step 5
 internal val TANK_DEPTHS = 5..100 step 5
 
+enum class LavaMaterial(val label: String) {
+    Classic("Classic wax"),
+    Subsurface("Subsurface wax"),
+    Emissive("Emissive"),
+    FrostedGlass("Frosted glass"),
+    Polyethylene("UHMW polyethylene"),
+}
+
 data class Options(
     val reference: Int = 440, val tolerance: Int = DEFAULT_TOLERANCE, val advanced: Boolean = false,
     val haptics: Boolean = true, val reducedMotion: Boolean = false, val autoAdvance: Boolean = true,
     val blobCount: Int = DEFAULT_BLOB_COUNT, val blobSize: Int = DEFAULT_BLOB_SIZE,
-    val tankDepth: Int = DEFAULT_TANK_DEPTH,
+    val tankDepth: Int = DEFAULT_TANK_DEPTH, val lavaMaterial: LavaMaterial = LavaMaterial.Classic,
 )
 
 data class Guide(val index: Int, val tuned: Int = 0, val skipped: Int = 0, val complete: Boolean = false) {

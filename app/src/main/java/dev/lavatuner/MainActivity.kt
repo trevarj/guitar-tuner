@@ -111,8 +111,9 @@ private fun Tuner(s: Session, foreground: Boolean, granted: Boolean, blocked: Bo
     val count = s.options.blobCount
     val size = s.options.blobSize
     val depth = s.options.tankDepth
-    val lava = remember(resources) { Lava(resources, count, size, depth) }
-    LaunchedEffect(lava, count, size, depth) { lava.configure(count, size, depth) }
+    val material = s.options.lavaMaterial
+    val lava = remember(resources) { Lava(resources, count, size, depth, material) }
+    LaunchedEffect(lava, count, size, depth, material) { lava.configure(count, size, depth, material) }
     val reading by rememberUpdatedState(s.lavaReading)
     val still = s.options.reducedMotion || !ValueAnimator.areAnimatorsEnabled()
     val running = foreground && s.active

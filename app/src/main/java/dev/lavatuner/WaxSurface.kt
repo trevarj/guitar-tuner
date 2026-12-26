@@ -35,6 +35,10 @@ internal const val LOBE_FLOATS = 12 // three float4 uniforms per lobe
 internal const val WAX_BLEND = .94f
 internal const val STUDIO_SCALE = .385f
 internal const val STUDIO_RIM_SHADE = 22f
+internal const val CUTS_PER_WIDTH = 140f
+internal const val CUT_SKEW = .18f
+
+internal fun machiningContrast(width: Float) = .48f * smooth((width / CUTS_PER_WIDTH - 2f) * .5f)
 
 /** A bent ellipsoid. Its squared half-height is a paraboloid in local
  * coordinates. Unlike a radial distance, it has a smooth normal at the pole.
@@ -198,6 +202,26 @@ internal class WaxRow(val size: Int) {
     }
 }
 
+private fun bilinear(image: IntArray, top: Int, bottom: Int, right: Int, tx: Float, ty: Float): Float {
+    val a = image[top] and 255
+    val b = image[bottom] and 255
+    val upper = a + tx * ((image[top + right] and 255) - a)
+    val lower = b + tx * ((image[bottom + right] and 255) - b)
+    return upper + ty * (lower - upper)
+}
+
+internal class FrostedStage(val width: Int, val height: Int, val pixels: IntArray) {
+    fun tone(u: Float, v: Float): Float {
+        val x = (u * width - .5f).coerceIn(0f, width - 1f)
+        val y = (v * height - .5f).coerceIn(0f, height - 1f)
+        val i = x.toInt()
+        val j = y.toInt()
+        val top = j * width + i
+        val bottom = if (j + 1 < height) top + width else top
+        return bilinear(pixels, top, bottom, if (i + 1 < width) 1 else 0, x - i, y - j) / 255f
+    }
+}
+
 /** Use the original Blender sphere as a material capture: the key, rim and
  * bounce strips move continuously with the normal, not with a sprite's spin.
  */
@@ -205,21 +229,19 @@ internal class WaxLight(private val image: IntArray, private val side: Int) {
     private val center = (side - 1) * .5f
     private val scale = side * STUDIO_SCALE // stay inside the sphere's irregular alpha rim
 
-    fun sample(x: Float, y: Float, zSquared: Float): Int {
-        val inv = 1f / max(.035f, x*x + y*y + zSquared)
-        val factor = scale * sqrt(inv)
-        val u = center + x*factor
-        val v = center + y*factor
+    private fun studio(u: Float, v: Float): Float {
         val i = u.toInt()
         val j = v.toInt()
         val top = j*side + i
-        val bottom = top + side
-        val tx = u - i
-        val a = image[top] and 255
-        val b = image[bottom] and 255
-        val upper = a + tx * ((image[top+1] and 255) - a)
-        val lower = b + tx * ((image[bottom+1] and 255) - b)
-        val gray = upper + (v - j) * (lower - upper)
+        return bilinear(image, top, top + side, 1, u - i, v - j)
+    }
+
+    fun reflection(nx: Float, ny: Float) = studio(center + nx*scale, center + ny*scale) / 255f
+
+    fun sample(x: Float, y: Float, zSquared: Float): Int {
+        val inv = 1f / max(.035f, x*x + y*y + zSquared)
+        val factor = scale * sqrt(inv)
+        val gray = studio(center + x*factor, center + y*factor)
         val roll = max(0f, 1f - 2.4f * zSquared * inv)
         return (gray - roll*roll * STUDIO_RIM_SHADE + .5f).toInt().coerceAtLeast(0)
     }
@@ -232,10 +254,29 @@ internal class WaxSurface(val width: Int, val height: Int, private val light: Wa
     val pixels = IntArray(width * height)
     private val visible = WaxRow(width)
     private val layer = WaxRow(width)
+    private val step = 1f / width
+    private val cuts = machiningContrast(width.toFloat())
+    private var material = LavaMaterial.Classic
+    private var red = 0f
+    private var green = 0f
+    private var blue = 0f
+    private var frost: FrostedStage? = null
+    private var inverseAspect = 1f
+    private var cutOrigin = 0f
 
     fun shade(bodies: Array<out WaxParcel>, contacts: WaxContacts, count: Int,
-              core: WaxLobe, pull: Float, left: Float, top: Float) {
-        val step = 1f / width
+              core: WaxLobe, pull: Float, left: Float, top: Float,
+              material: LavaMaterial = LavaMaterial.Classic, tint: Int = 0xf44255,
+              frost: FrostedStage? = null, aspect: Float = height.toFloat() / width) {
+        this.material = material
+        if (material != LavaMaterial.Classic) {
+            red = ((tint ushr 16) and 255) / 255f
+            green = ((tint ushr 8) and 255) / 255f
+            blue = (tint and 255) / 255f
+        }
+        this.frost = frost
+        if (material == LavaMaterial.FrostedGlass) inverseAspect = 1f / aspect
+        if (material == LavaMaterial.Polyethylene) cutOrigin = top + CUT_SKEW * left
         val x = left + .5f * step
         val wet = smooth(pull / .44f)
         val halfGap = contacts.halfGap
@@ -245,7 +286,8 @@ internal class WaxSurface(val width: Int, val height: Int, private val light: Wa
         val back = if (wet == 0f) visible else layer
         pixels.fill(0)
         for (j in 0 until height) {
-            val y = top + (j + .5f) * step
+            val viewY = (j + .5f) * step
+            val y = top + viewY
             val offset = j * width
             visible.clear()
             for (i in 0 until planeBreak) {
@@ -253,7 +295,7 @@ internal class WaxSurface(val width: Int, val height: Int, private val light: Wa
                 if (k < count) bodies[k].lobe.deposit(visible, x, y, step)
             }
             if (planeBreak < order.size && count > 0) {
-                if (wet == 0f) paint(visible, offset, halfGap)
+                if (wet == 0f) paint(visible, offset, halfGap, viewY)
                 back.clear()
                 for (i in planeBreak until order.size) {
                     val k = order[i]
@@ -262,13 +304,13 @@ internal class WaxSurface(val width: Int, val height: Int, private val light: Wa
                 if (back === layer) visible.behind(layer, wet)
             }
             if (pull > 0f) core.deposit(visible, x, y, step)
-            paint(visible, offset, halfGap)
+            paint(visible, offset, halfGap, viewY)
         }
     }
 
     // Front to back. Composite the fractional coverage at a silhouette, but
     // never evaluate a hidden light sample or shade a joined internal rim.
-    private fun paint(row: WaxRow, offset: Int, halfGap: Float) {
+    private fun paint(row: WaxRow, offset: Int, halfGap: Float, viewY: Float) {
         for (i in row.first until row.end) {
             val h = row.height[i]
             if (h == Float.NEGATIVE_INFINITY) continue
@@ -286,16 +328,73 @@ internal class WaxSurface(val width: Int, val height: Int, private val light: Wa
             val alpha = coverage + (back + .5f).toInt()
             if (alpha == coverage) continue
             val radius = row.radius[i]
-            var zSquared = 2f * max(0f, h) / radius
+            val profile = 2f * max(0f, h) / radius
+            var zSquared = profile
             if (radius > halfGap) {
                 val aspect = halfGap / radius
                 zSquared /= aspect * aspect
             }
-            var gray = light.sample(nx, ny, zSquared)
-            if (coverage > 0) {
-                gray = (((front and 255) * coverage + gray * back) / (coverage + back) + .5f).toInt()
+            val rgb = if (material == LavaMaterial.Classic) {
+                light.sample(nx, ny, zSquared) * 0x010101
+            } else {
+                illuminate(nx, ny, profile, zSquared, min(radius, halfGap), (i + .5f) * step, viewY)
             }
-            pixels[index] = (alpha shl 24) or (gray * 0x010101)
+            val color = if (coverage == 0) rgb else composite(front, coverage, rgb, back)
+            pixels[index] = (alpha shl 24) or color
         }
+    }
+
+    private fun composite(front: Int, coverage: Int, rgb: Int, back: Float): Int {
+        fun channel(shift: Int): Int {
+            val a = (front ushr shift) and 255
+            val b = (rgb ushr shift) and 255
+            return ((a * coverage + b * back) / (coverage + back) + .5f).toInt() shl shift
+        }
+        return channel(16) or channel(8) or channel(0)
+    }
+
+    private fun color(strength: Float, white: Float, transmitted: Float = 0f): Int {
+        fun channel(tint: Float): Int {
+            val base = strength * tint + white
+            val value = if (transmitted > 0f) sqrt(base * base + transmitted) else base
+            return min(255, (255f * value + .5f).toInt())
+        }
+        return (channel(red) shl 16) or (channel(green) shl 8) or channel(blue)
+    }
+
+    private fun illuminate(gx: Float, gy: Float, profile: Float, zSquared: Float, slab: Float,
+                           x: Float, y: Float): Int {
+        val slope2 = gx*gx + gy*gy
+        val inv = 1f / sqrt(max(.035f, slope2 + profile))
+        val nx = gx * inv
+        val ny = gy * inv
+        val key = .5f - .29f*nx - .40f*ny
+        val depth = sqrt(min(1f, profile))
+        val edge = 1f - depth
+        val rim = 1f - zSquared / max(.035f, slope2 + zSquared)
+        if (material == LavaMaterial.Subsurface) {
+            val through = (.4f + .6f*key) / (1f + depth * (1.15f + 13f*slab))
+            return color(.36f + .23f*key + .61f*through, .01f + .49f*through*through + .035f*rim)
+        }
+        if (material == LavaMaterial.Polyethylene) {
+            val strip = smooth((light.reflection(nx, ny) - .64f) / .28f)
+            val sheen = max(0f, .72f*depth - .46f*nx - .52f*ny)
+            var specular = .155f*strip + .095f*sheen*sheen*sheen*sheen
+            if (cuts > 0f && specular > 0f) {
+                val phase = (cutOrigin + y + CUT_SKEW*x) * CUTS_PER_WIDTH
+                val groove = max(0f, 1f - 3.6f*abs(phase - floor(phase) - .5f))
+                specular *= 1f + cuts * (.278f - groove)
+            }
+            val diffuse = .59f + .185f*key + .095f*depth + .155f*edge*edge + .045f*rim
+            val gray = min(255, (255f * (diffuse + specular) + .5f).toInt())
+            return gray * 0x010101
+        }
+        val glow = .79f + .22f*depth + .045f*key - .085f*rim
+        val white = .025f + .105f*depth*depth + .018f*key
+        if (material == LavaMaterial.Emissive) return color(glow, white)
+        val deflect = .8f * slab
+        val scene = frost?.tone(x - deflect*nx, (y - deflect*ny) * inverseAspect) ?: 0f
+        val scattered = .10f + 1.18f*scene + .095f*edge + .08f*rim + .05f*key
+        return color(glow, white, scattered)
     }
 }

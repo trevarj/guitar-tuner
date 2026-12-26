@@ -25,14 +25,23 @@ fun FullSheet(s: Session, modifier: Modifier) {
         Page.Settings -> "Settings"
         else -> "Guide complete"
     }
+    val settings = s.page == Page.Settings
     Column(modifier.fillMaxWidth().glass(26.dp, true).padding(horizontal = 18.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Grip()
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (s.page != Page.Summary) Action("Back") { s.page = if (s.page == Page.Editor) Page.Presets else Page.Panel }
-            Text(title, Modifier.weight(1f).semantics { heading() }, color = Ink, fontSize = 22.sp,
-                fontWeight = FontWeight.SemiBold, lineHeight = 27.sp)
-            if (s.page == Page.Presets) Action("New") { s.openEditor(null) }
+        Column(
+            if (settings) Modifier.fillMaxWidth().heightIn(min = 48.dp).swipe(false) { s.page = Page.Dial }
+            else Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Grip()
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (!settings && s.page != Page.Summary) {
+                    Action("Back") { s.page = if (s.page == Page.Editor) Page.Presets else Page.Panel }
+                }
+                Text(title, Modifier.weight(1f).semantics { heading() }, color = Ink, fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold, lineHeight = 27.sp)
+                if (s.page == Page.Presets) Action("New") { s.openEditor(null) }
+            }
         }
         HorizontalDivider(color = Line)
         when (s.page) {
@@ -188,6 +197,9 @@ private fun Preferences(s: Session) {
         Toggle("Auto-advance in guides", o.autoAdvance) { s.configure(s.options.copy(autoAdvance = it)) }
         HorizontalDivider(color = Line)
         Label("Appearance", Modifier.semantics { heading() })
+        Selector("Lava material", LavaMaterial.entries.map { it.label }, o.lavaMaterial.ordinal) {
+            s.configure(s.options.copy(lavaMaterial = LavaMaterial.entries[it]))
+        }
         AppearanceSlider("Blob count", o.blobCount, BLOB_COUNTS, "", s::saveBlobAppearance) {
             s.stageAppearance(count = it)
         }

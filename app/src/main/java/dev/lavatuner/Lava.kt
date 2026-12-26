@@ -117,29 +117,87 @@ private class BacklitLava(res: Resources) {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var width = 0f
     private var height = 0f
+    private var frostAspect = 0f
+    private val frostFrames = arrayOfNulls<FrostedBackdrop>(6)
 
     fun draw(canvas: Canvas, w: Float, h: Float, seconds: Float) {
         if (w != width || h != height) {
             width = w
             height = h
-            val scale = max(w / frameWidth, h / frameHeight)
-            val x = (w - frameWidth * scale) / 2
-            val y = (h - frameHeight * scale) / 2
-            destination.set(x, y, w - x, h - y)
+            fit(destination, w, h)
         }
-        val phase = seconds * .6f % 6
+        val phase = phase(seconds)
         val frame = phase.toInt()
-        drawFrame(canvas, frame, 255)
+        drawFrame(canvas, destination, frame, 255)
         val mix = ((phase - frame) * 255).roundToInt()
-        if (mix > 0) drawFrame(canvas, (frame + 1) % 6, mix)
+        if (mix > 0) drawFrame(canvas, destination, (frame + 1) % 6, mix)
     }
 
-    private fun drawFrame(canvas: Canvas, index: Int, alpha: Int) {
+    fun frosted(aspect: Float, seconds: Float): FrostedBackdrop {
+        if (frostAspect != aspect) {
+            frostAspect = aspect
+            frostFrames.fill(null)
+        }
+        val index = phase(seconds).roundToInt() % frostFrames.size
+        frostFrames[index]?.let { return it }
+        val bitmap = Bitmap.createBitmap(48, 96, Bitmap.Config.ARGB_8888)
+        val w = bitmap.width.toFloat()
+        val h = w * aspect
+        val bounds = RectF()
+        fit(bounds, w, h)
+        val canvas = Canvas(bitmap)
+        canvas.scale(1f, bitmap.height / h)
+        drawFrame(canvas, bounds, index, 255)
+        return FrostedBackdrop(bitmap).also { frostFrames[index] = it }
+    }
+
+    private fun phase(seconds: Float) = seconds * .6f % 6
+
+    private fun fit(bounds: RectF, w: Float, h: Float) {
+        val scale = max(w / frameWidth, h / frameHeight)
+        val x = (w - frameWidth * scale) / 2
+        val y = (h - frameHeight * scale) / 2
+        bounds.set(x, y, w - x, h - y)
+    }
+
+    private fun drawFrame(canvas: Canvas, bounds: RectF, index: Int, alpha: Int) {
         val x = index % 3 * frameWidth
         val y = index / 3 * frameHeight
         source.set(x, y, x + frameWidth, y + frameHeight)
         paint.alpha = alpha
-        canvas.drawBitmap(atlas, source, destination, paint)
+        canvas.drawBitmap(atlas, source, bounds, paint)
+    }
+}
+
+private class FrostedBackdrop(val bitmap: Bitmap) {
+    val sample: FrostedStage
+
+    init {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        val scratch = IntArray(pixels.size)
+        val kernel = intArrayOf(1, 6, 15, 20, 15, 6, 1)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (y in 0 until h) for (x in 0 until w) {
+            var sum = 32
+            for (k in kernel.indices) {
+                val column = (x + k - 3).coerceIn(0, w - 1)
+                sum += kernel[k] * (pixels[y * w + column] and 255)
+            }
+            scratch[y * w + x] = sum shr 6
+        }
+        for (y in 0 until h) for (x in 0 until w) {
+            var sum = 32
+            for (k in kernel.indices) {
+                val row = (y + k - 3).coerceIn(0, h - 1)
+                sum += kernel[k] * scratch[row * w + x]
+            }
+            pixels[y * w + x] = 0xff000000.toInt() or ((sum shr 6) * 0x010101)
+        }
+        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+        bitmap.setHasAlpha(false)
+        sample = FrostedStage(w, h, pixels)
     }
 }
 
@@ -184,6 +242,7 @@ private class FieldImage(columns: Int, rows: Int, light: WaxLight) {
     val bounds = RectF()
     var stamp = -1
     var coreDiameter = 0f
+    var aspect = 0f
 
     fun upload() {
         image.setPixels(surface.pixels, 0, surface.width, 0, 0, surface.width, surface.height)
@@ -195,8 +254,12 @@ private class FieldImage(columns: Int, rows: Int, light: WaxLight) {
  * Thermal lag at the reservoirs drives buoyancy against viscous drag; deformation is a
  * damped capillary mode. Bodies keep their free paths behind the pitch-dependent pull.
  */
-class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private var tankDepth: Int) {
+class Lava(
+    res: Resources, private var blobCount: Int, blobSize: Int, private var tankDepth: Int,
+    private var material: LavaMaterial,
+) {
     private val backdrop = BacklitLava(res)
+    private val stage by lazy(LazyThreadSafetyMode.NONE) { LavaStage() }
     private val bank = BitmapFactory.decodeResource(res, R.drawable.lava_bank).contour()
     private val pocket = BitmapFactory.decodeResource(res, R.drawable.lava_pocket).contour()
     private val bead = BitmapFactory.decodeResource(res, R.drawable.lava_bead).contour()
@@ -230,6 +293,7 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private va
     private var blobScale = BROADEN * blobSize / 100f
     private var spread = 1f
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val materialPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val reflectionMask = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
     private var leftReflection: Shader? = null
     private var rightReflection: Shader? = null
@@ -272,9 +336,10 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private va
         spread = next
     }
 
-    fun configure(count: Int, size: Int, depth: Int) {
+    fun configure(count: Int, size: Int, depth: Int, material: LavaMaterial) {
         val scale = BROADEN * size / 100f
-        if (count == blobCount && scale == blobScale && depth == tankDepth) return
+        if (count == blobCount && scale == blobScale && depth == tankDepth && material == this.material) return
+        this.material = material
         if (count != blobCount || scale != blobScale) {
             blobCount = count
             blobScale = scale
@@ -389,6 +454,10 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private va
         @Suppress("UNUSED_VARIABLE") val frame = tick
         backdrop.draw(canvas, w, h, elapsed)
         if (radius <= 0f) return
+        if (material != LavaMaterial.Classic) {
+            stage.draw(canvas, w, h, material, palette, bodies,
+                if (pull >= ISOLATED) 0 else blobCount, pull, blobScale, center.x, center.y)
+        }
         reflectionMask.alpha = (255f - 115f * pull).roundToInt()
         fun reflect(left: Float, right: Float, axis: Float, mask: Shader?) {
             val layer = canvas.saveLayer(left, 0f, right, h, null)
@@ -428,10 +497,12 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private va
         val top = -this@Lava.center.y / width
         val diameter = 1.89f * radius / width * sqrt(pull)
         val count = if (assembled) 0 else blobCount
+        val frost = if (material == LavaMaterial.FrostedGlass) backdrop.frosted(height, elapsed) else null
         if (image.stamp != frame || image.bounds.left != left || image.bounds.top != top ||
-            image.coreDiameter != diameter) {
+            image.coreDiameter != diameter || image.aspect != height) {
             image.stamp = frame
             image.coreDiameter = diameter
+            image.aspect = height
             image.bounds.set(left, top, left + 1f, top + rows.toFloat() / columns)
             val timing = native == null && measureFrame
             val start = if (timing) System.nanoTime() else 0L
@@ -442,7 +513,7 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private va
             if (pull > 0f) {
                 core.place(coreContour, 0f, 0f, diameter, diameter, 0f, elapsed, .61f, .29f)
             }
-            image.surface.shade(bodies, contacts, count, core, pull, left, top)
+            image.surface.shade(bodies, contacts, count, core, pull, left, top, material, palette, frost?.sample, height)
             image.upload()
             if (timing) {
                 renderNanos = System.nanoTime() - start
@@ -450,9 +521,10 @@ class Lava(res: Resources, private var blobCount: Int, blobSize: Int, private va
             }
         }
         if (!frosted && native != null) {
-            native.draw(canvas, left, top, width, height, count, core, pull, paint.colorFilter)
+            native.draw(canvas, left, top, width, height, count, core, pull, paint.colorFilter, material, palette, frost?.bitmap)
         } else {
-            canvas.drawBitmap(if (frosted) image.diffuse else image.image, null, image.bounds, paint)
+            canvas.drawBitmap(if (frosted) image.diffuse else image.image, null, image.bounds,
+                if (material == LavaMaterial.Classic) paint else materialPaint)
         }
         canvas.restore()
         if (!frosted && (image !== lastField || width != lastWidth || height != lastAspect)) {
